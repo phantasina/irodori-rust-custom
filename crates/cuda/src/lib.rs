@@ -18,7 +18,7 @@ use cudarc::{
     },
     nvrtc,
 };
-use iro_gpu::{Backend, Id, Op};
+use iro_gpu::{Backend, Dtype, Id, Op};
 use std::{collections::HashMap, sync::Arc};
 mod fuse;
 mod lt;
@@ -511,7 +511,7 @@ fn residual_needs_a_complete_overwrite_before_any_read() {
             m: 1500,
             n: 1280,
             k: 1280,
-            bf16: true,
+            dtype: Dtype::Bf16,
         },
         3,
         1,
@@ -2464,6 +2464,12 @@ impl Backend for Cuda {
             "bf16"
         }
     }
+    fn linear_dtype(&self) -> Dtype {
+        // `set_fp16()` keeps using the existing packed Linear kernels; they
+        // read `self.fp16` to select FP16 rather than BF16. The new explicit
+        // `Dtype::F16` Linear opcode is rejected above until validated here.
+        Dtype::Bf16
+    }
     fn set_bf16(&mut self, enabled: bool) {
         self.packed = None;
         self.graph = None;
@@ -2607,7 +2613,16 @@ impl Cuda {
                 let precision = if self.mixed { 1 + self.fp16 as u32 } else { 0 };
                 launch!(self, "modulate", len, y, x, table, branch, len as u32, precision);
             }
-            Op::Linear { m, n, k, bf16 } => {
+            Op::Linear { m, n, k, dtype } => {
+                // CUDA FP16 weights/activations and the FP16 attention kernels
+                // are a separate decoder path. A mixed-precision RF Linear in
+                // F16 is not implemented on this backend; never route it to
+                // the BF16/NVFP4 kernels or silently widen it to F32.
+                ensure!(
+                    dtype != Dtype::F16,
+                    "CUDA Linear does not support F16 operands; FP16 is only available through the mixed decoder path"
+                );
+                let bf16 = dtype.is_packed();
                 let len = size(&[m, n])?;
                 let y = self.fp(out, len)?;
                 let xlen = size(&[m, k])?;

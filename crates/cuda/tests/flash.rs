@@ -1,7 +1,7 @@
 //! Compare explicit BF16 Tensor Core attention with the FP32 reference on the
 //! same CUDA device, using exactly representable Q/K/V inputs.
 use anyhow::Result;
-use iro_gpu::{Backend, Id, Op::*};
+use iro_gpu::{Backend, Dtype, Id, Op::*};
 
 fn put(g: &mut dyn Backend, values: &[f32]) -> Result<Id> {
     let bytes = values
@@ -104,7 +104,7 @@ fn verify(mode: &str, half: bool) -> Result<()> {
             m,
             n,
             k,
-            bf16: true,
+            dtype: Dtype::Bf16,
         };
         g.set_bf16(false);
         g.run(linear, y, x, z, bias)?;

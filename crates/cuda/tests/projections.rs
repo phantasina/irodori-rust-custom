@@ -1,7 +1,7 @@
 //! Projection pack reuse regression. Run with IRO_CUDA_PROFILE=1 to include
 //! 60-second DiT and guided MLP dimensions in the same fixed-input test.
 use anyhow::Result;
-use iro_gpu::{Backend, Id, Op};
+use iro_gpu::{Backend, Dtype, Id, Op};
 
 fn input(g: &mut dyn Backend, n: usize) -> Result<Id> {
     let bytes = (0..n)
@@ -64,13 +64,13 @@ fn packed_mlp() -> Result<()> {
             m,
             n: H,
             k: D,
-            bf16: true,
+            dtype: Dtype::Bf16,
         };
         let down = Op::Linear {
             m,
             n: D,
             k: H,
-            bf16: true,
+            dtype: Dtype::Bf16,
         };
         let point = |kind| Op::Map {
             len: m * H,
@@ -222,7 +222,7 @@ fn shared_input() -> Result<()> {
                             m,
                             n,
                             k,
-                            bf16: true,
+                            dtype: Dtype::Bf16,
                         },
                         y,
                         x,
@@ -270,7 +270,7 @@ fn shared_input() -> Result<()> {
                 m,
                 n,
                 k,
-                bf16: true,
+                dtype: Dtype::Bf16,
             };
             g.run(linear, y, x, w, 0)?;
             // The reference attention path reuses the same scratch even

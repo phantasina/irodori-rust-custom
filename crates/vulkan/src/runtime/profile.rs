@@ -77,6 +77,8 @@ pub(super) fn label(grid: &Grid, shapes: bool) -> String {
         1 => ["rmsnorm", "layernorm", "weightnorm"][p[3] as usize],
         2 if p[3] != 0 => "gemm_packed",
         2 => "gemm_fp32",
+        crate::dispatch::GEMM_F16 => "gemm_f16",
+        crate::dispatch::GEMV_F16 => "gemv_f16",
         3 => "attention",
         crate::dispatch::GEMV if p[8] != 0 => "modulation_gemv",
         crate::dispatch::GEMV => "gemv",

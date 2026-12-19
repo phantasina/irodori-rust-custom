@@ -299,7 +299,7 @@ fn span_checks() {
 #[test]
 #[ignore = "scheduled Vulkan GPU required"]
 fn upsample_tiles() -> Result<()> {
-    use iro_gpu::Op;
+    use iro_gpu::{Dtype, Op};
     let mut g = super::open_device(0, true)?;
     g.set_bf16(true);
     if !g.reference_schedule() || g.pipelines[super::UP96] == vk::Pipeline::null() {
@@ -316,7 +316,7 @@ fn upsample_tiles() -> Result<()> {
             m,
             n,
             k,
-            bf16: false,
+            dtype: Dtype::F32,
         };
         let x = g.alloc(m * k * 4)?;
         let w = g.alloc(n * k * 4)?;

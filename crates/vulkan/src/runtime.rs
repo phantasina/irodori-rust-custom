@@ -9,7 +9,7 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use ash::{vk, Device};
-use iro_gpu::{Backend, Id, Op};
+use iro_gpu::{Backend, Dtype, Id, Op};
 use std::{io::Cursor, ptr};
 mod attention;
 mod graph;
@@ -18,9 +18,9 @@ mod residual;
 #[cfg(test)]
 mod tail;
 use super::dispatch::{
-    dit_interval, parallel_down, ATTN_KV, ATTN_XE, CONV_PACK, CONV_XE, ENCODER_K16, PACK_KV, RF_K8,
-    RF_PACK, RF_TILED, SHORT_DOWN, SHORT_GATE, SHORT_PROJ, SPLIT6, TILED_GATE, TILED_PROJ, VAE7,
-    VAE_LINEAR, VAE_RES1, VAE_RES7,
+    dit_interval, parallel_down, ATTN_KV, ATTN_XE, CONV_PACK, CONV_XE, ENCODER_K16, GEMM_F16,
+    GEMV_F16, PACK_KV, RF_K8, RF_PACK, RF_TILED, SHORT_DOWN, SHORT_GATE, SHORT_PROJ, SPLIT6,
+    TILED_GATE, TILED_PROJ, VAE7, VAE_LINEAR, VAE_RES1, VAE_RES7,
 };
 use graph::{Node, Replay};
 
@@ -161,20 +161,44 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
         .queue_family_index(adapter.family)
         .queue_priorities(&[1.0]);
     unsafe {
+        let queues = [queue_info];
         let fast = if adapter.mma && std::env::var_os("IRO_VULKAN_NO_MMA").is_none() {
-            super::coop::create(&instance, adapter.gpu, &[queue_info]).ok()
+            super::coop::create(&instance, adapter.gpu, &queues, adapter.storage_16bit).ok()
         } else {
             None
         };
         adapter.mma = fast.is_some();
         let dev = if let Some(dev) = fast {
             dev
+        } else if adapter.props.api_version >= vk::API_VERSION_1_2 {
+            let mut vk11 = vk::PhysicalDeviceVulkan11Features::default()
+                .storage_buffer16_bit_access(adapter.storage_16bit);
+            let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
+                .shader_float16(adapter.shader_fp16);
+            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+            if adapter.storage_16bit {
+                info = info.push_next(&mut vk11);
+            }
+            if adapter.shader_fp16 {
+                info = info.push_next(&mut vk12);
+            }
+            instance.raw.create_device(adapter.gpu, &info, None)?
         } else {
-            instance.raw.create_device(
-                adapter.gpu,
-                &vk::DeviceCreateInfo::default().queue_create_infos(&[queue_info]),
-                None,
-            )?
+            let mut storage16 = vk::PhysicalDevice16BitStorageFeatures::default()
+                .storage_buffer16_bit_access(adapter.storage_16bit);
+            let mut float16 = vk::PhysicalDeviceShaderFloat16Int8Features::default()
+                .shader_float16(adapter.shader_fp16);
+            let exts = [c"VK_KHR_shader_float16_int8".as_ptr()];
+            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+            if adapter.storage_16bit {
+                info = info.push_next(&mut storage16);
+            }
+            if adapter.shader_fp16 {
+                info = info
+                    .enabled_extension_names(&exts)
+                    .push_next(&mut float16);
+            }
+            instance.raw.create_device(adapter.gpu, &info, None)?
         };
         let queue = dev.get_device_queue(adapter.family, 0);
         let norm64 = adapter.preferred("IRO_VULKAN_NORM64");
@@ -373,7 +397,8 @@ impl Vulkan {
         self.cache = d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?;
         let xe_long = self.adapter.raptor && option("IRO_VULKAN_XE_LONG", true);
         // Q[32][17], K/V[16][17] in vec4, plus 32x17 scalar scores.
-        let xe_attention = xe_long
+        let xe_attention = (xe_long
+            || (self.adapter.native_fp16 && option("IRO_VULKAN_ATTN_XE", true)))
             && self.adapter.props.limits.max_compute_shared_memory_size
                 >= (32 + 2 * 16) * 17 * 16 + 32 * 17 * 4;
         for (i, bytes) in SHADERS
@@ -397,6 +422,8 @@ impl Vulkan {
                 i,
                 VAE7 | VAE_RES7 | VAE_LINEAR | VAE_RES1 | super::dispatch::VAE_PACK
             ) || (i == ATTN_XE && !xe_attention)
+                || (matches!(i, GEMM_F16 | GEMV_F16)
+                    && (!self.adapter.native_fp16 || bytes.is_empty()))
                 || (i == RF_K8 && !(xe_long && self.tiled_rf))
                 || (i == SHUFFLE && !self.adapter.shuffle)
                 || (i == NORM64 && !self.norm64)
@@ -560,6 +587,8 @@ impl Vulkan {
                         SHUFFLE
                             | NORM64
                             | ATTN_XE
+                            | GEMM_F16
+                            | GEMV_F16
                             | RF_K8
                             | CONV_PACK
                             | CONV_XE
@@ -1149,7 +1178,7 @@ impl Backend for Vulkan {
                 m,
                 n: 1280,
                 k: 1280,
-                bf16: true,
+                dtype: Dtype::Bf16,
             },
             [y.range as usize, a.range as usize, b.range as usize, 0],
         )?;
@@ -1227,7 +1256,7 @@ impl Backend for Vulkan {
             m,
             n,
             k,
-            bf16: true,
+            dtype: Dtype::Bf16,
         } = op
         else {
             anyhow::bail!("invalid modulation")
@@ -1684,7 +1713,7 @@ impl Backend for Vulkan {
                 }
             } else if self.pipelines[ATTN_XE] != vk::Pipeline::null()
                 && self.round_linear
-                && !self.fp16
+                && (!self.fp16 || self.adapter.native_fp16)
                 && (250..=1500).contains(&rows)
                 && heads == 20
                 && window == 0
@@ -1726,8 +1755,30 @@ impl Backend for Vulkan {
         if let Op::Linear {
             m,
             n,
+            dtype: Dtype::F16,
+            ..
+        } = op
+        {
+            if self.fp16 && self.adapter.native_fp16 {
+                grid.constants[5] = self.round_linear as u32;
+                if grid.shader == super::dispatch::GEMV
+                    && self.pipelines[GEMV_F16] != vk::Pipeline::null()
+                {
+                    grid.shader = GEMV_F16;
+                } else if grid.shader == 2 && self.pipelines[GEMM_F16] != vk::Pipeline::null() {
+                    let blocks = m.div_ceil(64);
+                    let z = blocks.div_ceil(65535).max(1);
+                    let y = blocks.div_ceil(z);
+                    grid.shader = GEMM_F16;
+                    grid.groups = [n.div_ceil(64) as u32, y as u32, z as u32];
+                }
+            }
+        }
+        if let Op::Linear {
+            m,
+            n,
             k,
-            bf16: true,
+            dtype: Dtype::Bf16,
         } = op
         {
             grid.constants[5] = self.round_linear as u32;
@@ -1914,7 +1965,7 @@ fn compare_mid_projection() -> Result<()> {
                             m,
                             n: 1280,
                             k: 1280,
-                            bf16: true,
+                            dtype: Dtype::Bf16,
                         },
                         out,
                         x,
@@ -2020,7 +2071,7 @@ fn check_tiles(gpu: &mut Vulkan, shapes: &[(usize, usize, usize)]) -> Result<()>
                         m,
                         n,
                         k,
-                        bf16: true,
+                        dtype: Dtype::Bf16,
                     },
                     y,
                     x,

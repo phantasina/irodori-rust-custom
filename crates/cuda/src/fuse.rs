@@ -1,6 +1,6 @@
 //! A small graph-only peephole pass. Every candidate has already been
 //! shape-checked by the eager execution that recorded this command list.
-use super::{Command, Op, Residual};
+use super::{Command, Dtype, Op, Residual};
 
 /// The projection is still visible after replay. Writing it in the residual
 /// kernel is safe only if the gate table and skip input don't read it.
@@ -14,7 +14,7 @@ pub(super) fn match_projection(commands: &[Command], discard: bool) -> Option<Re
             m,
             n: 1280,
             k: 1280,
-            bf16: true,
+            dtype: Dtype::Bf16,
         },
         tmp,
         _,
@@ -98,7 +98,7 @@ mod tests {
                 m: 32,
                 n: 1280,
                 k: 1280,
-                bf16: true,
+                dtype: Dtype::Bf16,
             },
             3,
             1,

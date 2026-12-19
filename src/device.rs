@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use iro_gpu::{Backend, Id, Op};
+use iro_gpu::{Backend, Dtype, Id, Op};
 use iro_weights::{DType, Weights};
 use serde::Serialize;
 use std::{
@@ -933,14 +933,19 @@ impl Device {
                     m: x.rows,
                     n: w.rows,
                     k: x.d,
-                    bf16: true,
+                    dtype: Dtype::Bf16,
                 },
                 [y.id(), x.id(), w.id(), b.as_ref().map_or(0, T::id)],
             )?;
             return Ok(y);
         }
+        let dtype = if packed {
+            self.pool.borrow().backend.linear_dtype()
+        } else {
+            Dtype::F32
+        };
         let y = self
-            .gemm(x, &w, b.as_ref(), packed)
+            .gemm(x, &w, b.as_ref(), dtype)
             .with_context(|| name.to_string())?;
         if packed && self.pool.borrow().backend.linear_round_fused() {
             Ok(y)
@@ -948,7 +953,7 @@ impl Device {
             self.round(y)
         }
     }
-    pub fn gemm(&self, x: &T, w: &T, b: Option<&T>, bf16: bool) -> Result<T> {
+    pub fn gemm(&self, x: &T, w: &T, b: Option<&T>, dtype: Dtype) -> Result<T> {
         ensure!(
             x.d == w.d && b.is_none_or(|v| v.len() == w.rows),
             "GEMM shape {} {} {}",
@@ -963,7 +968,7 @@ impl Device {
                 m: x.rows,
                 n: w.rows,
                 k: x.d,
-                bf16,
+                dtype,
             },
             x,
             Some(w),

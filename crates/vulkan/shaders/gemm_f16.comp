@@ -1,0 +1,82 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+// Portable native FP16-storage / FP32-accumulate GEMM (subgroup-size independent).
+// One 64x64 output tile per workgroup with K_TILE=16; each thread computes 8x4 outputs.
+// SMEM: X[16][65] (4160 B) + W[16][65] (4160 B) = 8320 B (<= 32 KiB).
+// Conversions happen once on global->SMEM; the inner FMA loop is pure FP32.
+layout(local_size_x=16,local_size_y=8) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { float a[]; };
+layout(set=0,binding=2,std430) readonly buffer B { uint b[]; };
+layout(set=0,binding=3,std430) readonly buffer C { float c[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+
+shared float X[16][65];
+shared float W[16][65];
+
+void main(){
+    uint m=p[0],n=p[1],k=p[2];
+    uint tileRow=(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z)*64u;
+    uint tileCol=gl_WorkGroupID.x*64u;
+    if(tileRow>=m) return;
+    uint lane=gl_LocalInvocationIndex,tx=gl_LocalInvocationID.x,ty=gl_LocalInvocationID.y;
+    bool aligned4=(k&3u)==0u;
+
+    vec4 acc[8];
+    [[unroll]] for(uint r=0u;r<8u;r++) acc[r]=vec4(0.0);
+
+    for(uint q=0u;q<k;q+=16u) {
+        [[unroll]] for(uint i=0u;i<2u;i++) {
+            uint z=(lane>>2)+i*32u,j=(lane&3u)<<2;
+            uint gr=tileRow+z,gc=tileCol+z;
+            if(aligned4) {
+                if(gr<m && q+j<k) {
+                    uint xOff=gr*k+q+j;
+                    vec4 v=vec4(a[xOff],a[xOff+1u],a[xOff+2u],a[xOff+3u]);
+                    X[j+0u][z]=float(float16_t(v.x));
+                    X[j+1u][z]=float(float16_t(v.y));
+                    X[j+2u][z]=float(float16_t(v.z));
+                    X[j+3u][z]=float(float16_t(v.w));
+                } else {
+                    X[j+0u][z]=0.0;X[j+1u][z]=0.0;X[j+2u][z]=0.0;X[j+3u][z]=0.0;
+                }
+                if(gc<n && q+j<k) {
+                    uint wOff=(gc*k+q+j)>>1;
+                    vec2 w0=unpackHalf2x16(b[wOff]);
+                    vec2 w1=unpackHalf2x16(b[wOff+1u]);
+                    W[j+0u][z]=w0.x;W[j+1u][z]=w0.y;W[j+2u][z]=w1.x;W[j+3u][z]=w1.y;
+                } else {
+                    W[j+0u][z]=0.0;W[j+1u][z]=0.0;W[j+2u][z]=0.0;W[j+3u][z]=0.0;
+                }
+            } else {
+                [[unroll]] for(uint t=0u;t<4u;t++) {
+                    X[j+t][z]=(gr<m && q+j+t<k)?float(float16_t(a[gr*k+q+j+t])):0.0;
+                    uint idx=gc*k+q+j+t;
+                    W[j+t][z]=(gc<n && q+j+t<k)?unpackHalf2x16(b[idx>>1])[idx&1u]:0.0;
+                }
+            }
+        }
+        barrier();
+
+        [[unroll]] for(uint t=0u;t<16u;t++) {
+            vec4 w=vec4(W[t][tx],W[t][tx+16u],W[t][tx+32u],W[t][tx+48u]);
+            [[unroll]] for(uint r=0u;r<8u;r++) acc[r]=fma(vec4(X[t][ty+8u*r]),w,acc[r]);
+        }
+        barrier();
+    }
+
+    [[unroll]] for(uint j=0u;j<4u;j++) {
+        uint col=tileCol+tx+16u*j;
+        if(col>=n) continue;
+        float bias=p[4]==0u?0.0:c[col];
+        [[unroll]] for(uint r=0u;r<8u;r++) {
+            uint row=tileRow+ty+8u*r;
+            if(row<m) {
+                float val=p[6]!=0u?float(float16_t(acc[r][j])):acc[r][j];
+                float z=val+bias;
+                y[row*n+col]=p[5]!=0u?float(float16_t(z)):z;
+            }
+        }
+    }
+}

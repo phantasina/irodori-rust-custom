@@ -1,7 +1,7 @@
 //! Optional, bounded stream profiling. Never insert timing nodes into a graph.
 use anyhow::Result;
 use cudarc::driver::{result, sys::CUevent_flags, CudaEvent, CudaStream};
-use iro_gpu::Op;
+use iro_gpu::{Dtype, Op};
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 const CAPACITY: usize = 4096;
@@ -131,7 +131,14 @@ impl Profile {
             Op::Modulate { rows, gated, .. } => {
                 (if gated { "Gate" } else { "AdaLN" }, [rows, 1280, 0])
             }
-            Op::Linear { m, n, k, bf16 } => (if bf16 { "Linear16" } else { "Linear32" }, [m, n, k]),
+            Op::Linear { m, n, k, dtype } => (
+                match dtype {
+                    Dtype::F32 => "Linear32",
+                    Dtype::Bf16 => "Linear16",
+                    Dtype::F16 => "LinearF16",
+                },
+                [m, n, k],
+            ),
             Op::Attn {
                 rows, keys, heads, ..
             } => ("Attention", [rows, keys, heads]),

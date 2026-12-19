@@ -1,5 +1,22 @@
 use anyhow::Result;
 pub type Id = usize; // 0 means absent
+/// Storage/compute precision of a mixed-precision matrix operand.
+/// `F32` keeps both activations and weights in f32; `Bf16` and `F16`
+/// store each matrix operand as two packed values per 32-bit word and
+/// accumulate in f32. A backend must reject a dtype it cannot execute
+/// rather than silently substituting another precision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dtype {
+    F32,
+    Bf16,
+    F16,
+}
+impl Dtype {
+    /// Matrix operands use two packed values per 32-bit word.
+    pub const fn is_packed(self) -> bool {
+        !matches!(self, Dtype::F32)
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
     // a [rows,1280], b [72,1280] current modulation table. index = 3*j.
@@ -10,12 +27,13 @@ pub enum Op {
         index: usize,
         gated: bool,
     },
-    // activations f32, linear W [n,k] packed bf16 iff bf16=true. bias optional f32
+    // activations f32, linear W [n,k] packed in `dtype`. bias optional f32.
+    // F32 reads f32 weights; Bf16/F16 read two mixed values per word.
     Linear {
         m: usize,
         n: usize,
         k: usize,
-        bf16: bool,
+        dtype: Dtype,
     }, // x,w,bias -> y
     Pack {
         len: usize,
@@ -101,7 +119,8 @@ pub enum Op {
 // Map inputs a[i], b[i%d], c[i%d]. d=len for elementwise.
 // 0 a+b*scale, 1 a*b, 2 silu(a), 3 silu(a)*b, 4 gelu_exact(a)*b,
 // 5 a*sigmoid(b), 6 tanh(a), 7 a+sin(a*b)^2/(b+1e-9),
-// 8 a*b+c, 9 a+scale, 10 a*scale, 11 round a to bf16 then extend to float
+// 8 a*b+c, 9 a+scale, 10 a*scale, 11 round a to the active mixed dtype
+// (bf16, or fp16 after set_fp16) then extend to float
 // 12 softplus(a), 13 exp(clamp(a, -3, 3))
 pub trait Backend {
     fn set_fp16(&mut self) -> Result<()> {
@@ -109,6 +128,16 @@ pub trait Backend {
     }
     fn mixed_dtype(&self) -> &'static str {
         "bf16"
+    }
+    /// Dtype passed to `Op::Linear` for packed model weights. Backends whose
+    /// legacy mixed precision mode reuses its packed linear kernels may keep
+    /// returning `Bf16`; the actual arithmetic then follows `mixed_dtype()`.
+    fn linear_dtype(&self) -> Dtype {
+        if self.mixed_dtype() == "fp16" {
+            Dtype::F16
+        } else {
+            Dtype::Bf16
+        }
     }
     // Same stream/command ordering as run(). Fills len f32 values with independent N(0,1).
     fn normal(&mut self, out: Id, len: usize, seed: u64, offset: u32) -> Result<()>;

@@ -1,7 +1,7 @@
 //! Compare compact tail loads with the same weights extended to full tiles.
 //! The generic GEMM uses scalar FMA, and MMA changes the summation order.
 use anyhow::Result;
-use iro_gpu::{Backend, Op};
+use iro_gpu::{Backend, Dtype, Op};
 
 #[test]
 #[ignore = "scheduled BF16 cooperative matrix device required"]
@@ -27,7 +27,7 @@ fn grouped_modulations_match_single_steps() -> Result<()> {
                 m,
                 n,
                 k,
-                bf16: true,
+                dtype: Dtype::Bf16,
             };
             g.normal(x, rows * k, 42, 1)?;
             g.modulation_gemv(linear(rows), [y, x, w, 0])?;
@@ -102,7 +102,7 @@ fn mma_tail() -> Result<()> {
                         m,
                         n: width,
                         k,
-                        bf16: true,
+                        dtype: Dtype::Bf16,
                     },
                     y,
                     x,
@@ -171,7 +171,7 @@ fn fma_mlp() -> Result<()> {
                         m,
                         n,
                         k,
-                        bf16: true,
+                        dtype: Dtype::Bf16,
                     },
                     y,
                     x,
@@ -226,7 +226,7 @@ fn packed_projection() -> anyhow::Result<()> {
             m,
             n: dim,
             k: dim,
-            bf16: true,
+            dtype: Dtype::Bf16,
         };
         let mut expected = vec![0u32; len];
         let mut got = expected.clone();

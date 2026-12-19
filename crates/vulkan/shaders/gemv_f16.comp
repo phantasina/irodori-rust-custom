@@ -1,0 +1,46 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// Native FP16-storage / FP32-accumulate GEMV for non-coopmat GPUs (subgroup-size independent).
+// SMEM: sums[4][32] = 512 B (<= 32 KiB).
+layout(local_size_x=32,local_size_y=4) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { float a[]; };
+layout(set=0,binding=2,std430) readonly buffer B { float16_t b[]; };
+layout(set=0,binding=3,std430) readonly buffer C { float c[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared float sums[4][32];
+
+uint groupId() { return gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y; }
+
+void main() {
+    uint x=gl_LocalInvocationID.x,r=gl_LocalInvocationID.y;
+    uint m=p[0],n=p[1],k=p[2],id=groupId()*4u+r;
+    uint row=p[8]!=0u?gl_WorkGroupID.y:(n==1u?id:0u);
+    uint col=p[8]!=0u?gl_WorkGroupID.x*4u+r:(n==1u?0u:id);
+    float sum=0.0;
+    if(row<m && col<n) {
+        uint chunk=p[7]==3u ? 16u : (p[7]==2u ? 24u : 0u);
+        uint start=chunk!=0u ? chunk*x : x;
+        uint limit=chunk!=0u ? min(k,start+chunk) : k;
+        uint stride=chunk!=0u ? 1u : (p[7]==1u ? 16u : 32u);
+        if(p[7]==1u && x>=16u) limit=0u;
+        for(uint j=start;j<limit;j+=stride) {
+            float v=a[row*k+j];
+            uint i=col*k+j;
+            sum=fma(float(float16_t(v)),float(b[i]),sum);
+        }
+    }
+    sums[r][x]=sum;
+    barrier();
+    uint halfWidth=p[7]==1u ? 8u : (p[7]==2u ? 4u : 16u);
+    for(uint step=halfWidth;step>0u;step>>=1u) {
+        if(x<step) sums[r][x]+=sums[r][x+step];
+        barrier();
+    }
+    if(x==0u && row<m && col<n) {
+        float val=p[6]!=0u?float(float16_t(sums[r][0])):sums[r][0];
+        float z=val+(p[4]==0u?0.0:c[col]);
+        y[row*n+col]=p[5]!=0u?float(float16_t(z)):z;
+    }
+}

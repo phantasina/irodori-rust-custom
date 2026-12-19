@@ -77,7 +77,7 @@ impl Device {
                     return Ok(y);
                 }
             }
-            self.gemm(input, &w, Some(&b), false)
+            self.gemm(input, &w, Some(&b), iro_gpu::Dtype::F32)
         };
         if k == 1 {
             return project(x);
@@ -107,7 +107,7 @@ impl Device {
     fn up(&self, x: &T, key: &str, stride: usize) -> Result<T> {
         let w = self.conv_weights(key, true)?;
         let b = self.param(&format!("{key}.bias"))?;
-        let cols = self.gemm(x, &w, None, false)?;
+        let cols = self.gemm(x, &w, None, iro_gpu::Dtype::F32)?;
         let input = x.rows;
         let rows = input * stride;
         let channels = b.len();

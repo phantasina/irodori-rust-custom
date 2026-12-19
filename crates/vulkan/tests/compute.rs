@@ -1,6 +1,6 @@
 //! Run with cargo test -p iro-vulkan --test compute -- --ignored --nocapture
 use anyhow::Result;
-use iro_gpu::{Backend, Op};
+use iro_gpu::{Backend, Dtype, Op};
 
 fn input(n: usize, seed: usize) -> Vec<f32> {
     (0..n)
@@ -193,7 +193,7 @@ fn compute() -> Result<()> {
                 .collect::<Vec<_>>();
             check(
                 g,
-                Op::Linear { m, n, k, bf16 },
+                Op::Linear { m, n, k, dtype: if bf16 { Dtype::Bf16 } else { Dtype::F32 } },
                 &x,
                 if bf16 { &packed } else { &w },
                 &bias,
@@ -202,7 +202,7 @@ fn compute() -> Result<()> {
             if bf16 {
                 g.set_bf16(true);
                 let low: Vec<_> = expected.iter().copied().map(bf).collect();
-                check(g, Op::Linear { m, n, k, bf16 }, &x, &packed, &bias, &low)?;
+                check(g, Op::Linear { m, n, k, dtype: Dtype::Bf16 }, &x, &packed, &bias, &low)?;
                 g.set_bf16(false);
             }
         }
@@ -546,7 +546,7 @@ fn compute() -> Result<()> {
                 m,
                 n: 2,
                 k: 2,
-                bf16: true,
+                dtype: Dtype::Bf16,
             },
             y,
             id,

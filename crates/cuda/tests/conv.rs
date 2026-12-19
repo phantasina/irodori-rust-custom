@@ -1,7 +1,7 @@
 //! Compare 7-tap shared-window GEMM with explicit im2col + GEMM.
 //! Optional IRO_CUDA_PROFILE=1 reports a synchronized 10-call mean.
 use anyhow::Result;
-use iro_gpu::{Backend, Id, Op};
+use iro_gpu::{Backend, Dtype, Id, Op};
 use std::time::Instant;
 
 fn random(g: &mut dyn Backend, n: usize, seed: &mut u32) -> Result<Id> {
@@ -55,7 +55,7 @@ fn decoder_tf32() -> Result<()> {
                             m: rows,
                             n: c,
                             k: c,
-                            bf16: false,
+                            dtype: Dtype::F32,
                         },
                         y,
                         x,
@@ -161,7 +161,7 @@ fn fused_residual() -> Result<()> {
             m: rows,
             n: c,
             k: c,
-            bf16: false,
+            dtype: Dtype::F32,
         };
         for d in [1, 3, 9] {
             let run = |g: &mut dyn Backend, fused: bool| -> Result<()> {
@@ -260,7 +260,7 @@ fn mono_conv() -> Result<()> {
                         m: rows,
                         n: 1,
                         k: 672,
-                        bf16: false,
+                        dtype: Dtype::F32,
                     },
                     y,
                     cols,
@@ -387,7 +387,7 @@ fn residual_conv() -> Result<()> {
                         m: rows,
                         n: channels,
                         k: channels * 7,
-                        bf16: false,
+                        dtype: Dtype::F32,
                     },
                     y,
                     cols,

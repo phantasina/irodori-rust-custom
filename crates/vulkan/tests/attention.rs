@@ -1,7 +1,7 @@
 //! Compare the packed CFG attention with explicit linears, RMSNorm,
 //! per-branch RoPE, concatenation, SDPA and sigmoid gating.
 use anyhow::Result;
-use iro_gpu::{Backend, Op};
+use iro_gpu::{Backend, Dtype, Op};
 use std::time::Instant;
 
 #[test]
@@ -87,7 +87,7 @@ fn packed_attention() -> Result<()> {
                 m,
                 n: D,
                 k: D,
-                bf16: true,
+                dtype: Dtype::Bf16,
             };
             for (i, y) in [q, k, v, gate].into_iter().enumerate() {
                 g.run(linear, y, x, weights[i], 0)?;

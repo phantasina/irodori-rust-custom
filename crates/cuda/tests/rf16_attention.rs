@@ -1,6 +1,6 @@
 //! Bitwise SM120 comparison of both visible and graph-only packed K8 outputs.
 use anyhow::Result;
-use iro_gpu::{Backend, Id, Op};
+use iro_gpu::{Backend, Dtype, Id, Op};
 
 const D: usize = 1280;
 
@@ -70,7 +70,7 @@ fn run(mode: &str) -> Result<Vec<Vec<u8>>> {
                         m,
                         n: D,
                         k: D,
-                        bf16: true,
+                        dtype: Dtype::Bf16,
                     },
                     tmp,
                     y,

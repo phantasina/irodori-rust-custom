@@ -1,5 +1,5 @@
 use anyhow::Result;
-use iro_gpu::{Backend, Id, Op::*};
+use iro_gpu::{Backend, Dtype, Id, Op::*};
 
 fn upload(g: &mut dyn Backend, v: &[f32]) -> Result<Id> {
     let b = v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
@@ -238,7 +238,7 @@ fn ops() -> Result<()> {
                 m: 2,
                 n: 2,
                 k: 3,
-                bf16,
+                dtype: if bf16 { Dtype::Bf16 } else { Dtype::F32 },
             },
             y,
             x,
@@ -440,7 +440,7 @@ fn ops() -> Result<()> {
             m: 2,
             n: 2,
             k: 2,
-            bf16: true,
+            dtype: Dtype::Bf16,
         },
         y,
         state,
@@ -511,7 +511,7 @@ fn fp16() -> Result<()> {
             m: 2,
             n: 2,
             k: 2,
-            bf16: true,
+            dtype: Dtype::Bf16,
         },
         y,
         x,

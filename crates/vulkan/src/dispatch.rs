@@ -1,5 +1,5 @@
 use anyhow::{ensure, Result};
-use iro_gpu::Op;
+use iro_gpu::{Dtype, Op};
 
 pub const ELEMENT: usize = 0;
 pub const NORM: usize = 1;
@@ -48,7 +48,9 @@ pub const TILED_PROJ: usize = 46;
 pub const TILED_GATE: usize = 47;
 pub const PACK_KV: usize = 48;
 pub const ATTN_KV: usize = 49;
-pub const SHADERS: [&[u8]; 50] = [
+pub const GEMM_F16: usize = 50;
+pub const GEMV_F16: usize = 51;
+pub const SHADERS: [&[u8]; 52] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -99,6 +101,8 @@ pub const SHADERS: [&[u8]; 50] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/pack_kv.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemv_f16.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -276,7 +280,7 @@ impl Grid {
     pub fn specialize_mlp(&mut self, wide: bool) {
         if let [m, 3680, 1280, 1, ..] = self.constants {
             let rows = m.div_ceil(64);
-            if self.shader == 2 && rows <= 65535 {
+            if self.shader == 2 && self.constants[9] == 0 && rows <= 65535 {
                 self.shader = FMA_MLP;
                 self.groups = [3680u32.div_ceil(if wide { 128 } else { 64 }), rows, 1];
             }
@@ -339,23 +343,28 @@ impl Grid {
                 check(len, len, 72 * 1280, if gated { len } else { 0 })?;
                 Self::element(&[12, len, index * 1280, gated as usize])
             }
-            Linear { m, n, k, bf16 } => {
+            Linear { m, n, k, dtype } => {
                 let weights = elements(&[k, n])?;
                 check(
                     elements(&[m, n])?,
                     elements(&[m, k])?,
-                    if bf16 { weights.div_ceil(2) } else { weights },
+                    if dtype.is_packed() { weights.div_ceil(2) } else { weights },
                     if c > 0 { n } else { 0 },
                 )?;
+                let fp16 = (dtype == Dtype::F16) as usize;
                 if n == 1 || m == 1 {
                     let [x, y] = split(m.max(n).div_ceil(4));
-                    return Self::new(GEMV, [x, y, 1], &[m, n, k, bf16 as usize, (c > 0) as usize]);
+                    return Self::new(
+                        GEMV,
+                        [x, y, 1],
+                        &[m, n, k, dtype.is_packed() as usize, (c > 0) as usize, 0, 0, 0, 0, fp16],
+                    );
                 }
                 let [y, z] = split(m.div_ceil(32));
                 Self::new(
                     2,
                     [n.div_ceil(64), y, z],
-                    &[m, n, k, bf16 as usize, (c > 0) as usize],
+                    &[m, n, k, dtype.is_packed() as usize, (c > 0) as usize, 0, 0, 0, 0, fp16],
                 )
             }
             Attn {
@@ -597,7 +606,7 @@ fn prefix_rows() {
                 m,
                 n,
                 k,
-                bf16: true,
+                dtype: Dtype::Bf16,
             },
             [m * n * 4, m * k * 4, n * k * 2, 0],
         )
@@ -607,20 +616,20 @@ fn prefix_rows() {
 }
 #[test]
 fn vae_projection_shapes() {
-    for (n, k, bf16, expected) in [
-        (1024, 32, false, false),
-        (1, 672, false, false),
-        (96, 96, true, false),
-        (1536, 7168, false, true),
-        (192, 192, false, true),
-        (96, 96, false, true),
-        (3072, 384, false, true),
-        (384, 192, false, true),
-        (128, 128, false, false),
+    for (n, k, dtype, expected) in [
+        (1024, 32, Dtype::F32, false),
+        (1, 672, Dtype::F32, false),
+        (96, 96, Dtype::Bf16, false),
+        (1536, 7168, Dtype::F32, true),
+        (192, 192, Dtype::F32, true),
+        (96, 96, Dtype::F32, true),
+        (3072, 384, Dtype::F32, true),
+        (384, 192, Dtype::F32, true),
+        (128, 128, Dtype::F32, false),
     ] {
         let m = 65;
         let mut grid = Grid::for_op(
-            Op::Linear { m, n, k, bf16 },
+            Op::Linear { m, n, k, dtype },
             [m * n * 4, m * k * 4, n * k * 4, 0],
         )
         .unwrap();
@@ -673,7 +682,7 @@ fn upsample_shape_guards() {
             m,
             n,
             k,
-            bf16: mixed,
+            dtype: if mixed { Dtype::Bf16 } else { Dtype::F32 },
         };
         let mut grid = Grid::for_op(
             op,
@@ -694,9 +703,9 @@ fn upsample_shape_guards() {
 }
 #[test]
 fn mlp_shape_guards() {
-    let grid = |m, n, k, bf16| {
-        let bytes = [4 * m * n, 4 * m * k, (if bf16 { 2 } else { 4 }) * n * k, 0];
-        let op = Op::Linear { m, n, k, bf16 };
+    let grid = |m, n, k, dtype: Dtype| {
+        let bytes = [4 * m * n, 4 * m * k, (if dtype.is_packed() { 2 } else { 4 }) * n * k, 0];
+        let op = Op::Linear { m, n, k, dtype };
         for i in 0..3 {
             let mut short = bytes;
             short[i] -= 4;
@@ -705,7 +714,7 @@ fn mlp_shape_guards() {
         Grid::for_op(op, bytes).unwrap()
     };
     for m in [16, 50, 64, 65, 3000] {
-        let mut g = grid(m, 3680, 1280, true);
+        let mut g = grid(m, 3680, 1280, Dtype::Bf16);
         let (pack, linear) = g.tiled_rf().unwrap();
         let tiles = m.div_ceil(64) as u32;
         assert_eq!(pack.groups, [40, tiles * 4, 1]);
@@ -717,26 +726,28 @@ fn mlp_shape_guards() {
         }
     }
     for g in [
-        grid(15, 1280, 1280, true),
-        grid(3001, 1280, 3680, true),
-        grid(50, 1280, 1280, false),
-        grid(50, 1280, 1296, true),
+        grid(15, 1280, 1280, Dtype::Bf16),
+        grid(3001, 1280, 3680, Dtype::Bf16),
+        grid(50, 1280, 1280, Dtype::F32),
+        grid(50, 1280, 1296, Dtype::Bf16),
+        grid(50, 1280, 1280, Dtype::F16),
     ] {
         assert!(g.tiled_rf().is_none());
     }
     for m in [2, 63, 64, 65, 128, 129, 1500, 3000] {
         for (wide, columns) in [(false, 58), (true, 29)] {
-            let mut g = grid(m, 3680, 1280, true);
+            let mut g = grid(m, 3680, 1280, Dtype::Bf16);
             g.specialize_mlp(wide);
             assert_eq!(g.shader, FMA_MLP);
             assert_eq!(g.groups, [columns, m.div_ceil(64) as u32, 1]);
         }
     }
     for mut g in [
-        grid(1, 3680, 1280, true),
-        grid(2, 3648, 1280, true),
-        grid(2, 3680, 1296, true),
-        grid(2, 3680, 1280, false),
+        grid(1, 3680, 1280, Dtype::Bf16),
+        grid(2, 3648, 1280, Dtype::Bf16),
+        grid(2, 3680, 1296, Dtype::Bf16),
+        grid(2, 3680, 1280, Dtype::F32),
+        grid(2, 3680, 1280, Dtype::F16),
     ] {
         let old = (g.shader, g.groups);
         g.specialize_mlp(true);
@@ -751,7 +762,7 @@ fn oversized_grid() {
             m: 2880000,
             n: 96,
             k: 96,
-            bf16: false,
+            dtype: Dtype::F32,
         },
         [2880000 * 96 * 4, 2880000 * 96 * 4, 96 * 96 * 4, 0],
     )
@@ -787,7 +798,7 @@ fn overflow_is_rejected() {
             m: 8,
             n: usize::MAX,
             k: 32,
-            bf16: true,
+            dtype: Dtype::F16,
         },
         Op::Transpose {
             rows: 1 << 28,

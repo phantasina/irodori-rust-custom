@@ -1,5 +1,5 @@
 use anyhow::Result;
-use iro_gpu::{Backend, Op};
+use iro_gpu::{Backend, Dtype, Op};
 use std::time::Instant;
 
 #[test]
@@ -56,7 +56,7 @@ fn packed_mlp() -> Result<()> {
             m,
             n,
             k,
-            bf16: true,
+            dtype: Dtype::Bf16,
         };
         let map = |kind| Op::Map {
             len,

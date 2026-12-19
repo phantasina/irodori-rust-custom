@@ -89,10 +89,13 @@ pub unsafe fn create(
     instance: &Instance,
     gpu: vk::PhysicalDevice,
     queues: &[vk::DeviceQueueCreateInfo<'_>],
+    storage_16bit: bool,
 ) -> Result<Device, vk::Result> {
     let mut bf = BfloatFeatures::new(vk::TRUE);
     let mut mat =
         vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+    let mut vk11 = vk::PhysicalDeviceVulkan11Features::default()
+        .storage_buffer16_bit_access(storage_16bit);
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
         .shader_float16(true)
         .vulkan_memory_model(true);
@@ -100,11 +103,14 @@ pub unsafe fn create(
         c"VK_KHR_shader_bfloat16".as_ptr(),
         ash::khr::cooperative_matrix::NAME.as_ptr(),
     ];
-    let info = vk::DeviceCreateInfo::default()
+    let mut info = vk::DeviceCreateInfo::default()
         .queue_create_infos(queues)
         .enabled_extension_names(&exts)
         .push_next(&mut vk12)
         .push_next(&mut mat)
         .push_next(&mut bf);
+    if storage_16bit {
+        info = info.push_next(&mut vk11);
+    }
     instance.raw.create_device(gpu, &info, None)
 }

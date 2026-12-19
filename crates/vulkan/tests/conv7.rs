@@ -1,6 +1,6 @@
 //! Check implicit convolution and profile the same shapes with explicit im2col.
 use anyhow::Result;
-use iro_gpu::{Backend, Op};
+use iro_gpu::{Backend, Dtype, Op};
 use std::time::Instant;
 
 #[test]
@@ -58,7 +58,7 @@ fn residual_pair() -> Result<()> {
                         m: rows,
                         n,
                         k: n,
-                        bf16: false,
+                        dtype: Dtype::F32,
                     },
                     temp,
                     y,
@@ -166,7 +166,7 @@ fn residuals() -> Result<()> {
                         m: rows,
                         n,
                         k: n * 7,
-                        bf16: false,
+                        dtype: Dtype::F32,
                     },
                     y,
                     cols,
@@ -255,7 +255,7 @@ fn mono() -> Result<()> {
                         m: rows,
                         n: 1,
                         k: 672,
-                        bf16: false,
+                        dtype: Dtype::F32,
                     },
                     y,
                     cols,

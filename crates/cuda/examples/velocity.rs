@@ -1,5 +1,5 @@
 use anyhow::Result;
-use iro_gpu::{Backend, Id, Op};
+use iro_gpu::{Backend, Dtype, Id, Op};
 use std::{fs, path::PathBuf};
 
 fn upload(g: &mut dyn Backend, data: &[u8]) -> Result<Id> {
@@ -63,7 +63,7 @@ fn main() -> Result<()> {
                     m,
                     n: 32,
                     k: 1280,
-                    bf16: true,
+                    dtype: Dtype::Bf16,
                 },
                 y,
                 input,

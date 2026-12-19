@@ -1,6 +1,6 @@
 //! Compare packed branch SDPA with the full K8 operation sequence.
 use anyhow::Result;
-use iro_gpu::{Backend, Id, Op::*};
+use iro_gpu::{Backend, Dtype, Id, Op::*};
 
 const D: usize = 1280;
 fn tensor(g: &mut dyn Backend, rows: usize, seed: &mut u32) -> Result<Id> {
@@ -90,7 +90,7 @@ fn packed_qkv() -> Result<()> {
             m,
             n: D,
             k: D,
-            bf16: true,
+            dtype: Dtype::Bf16,
         };
         let norm = Norm {
             rows: m * 20,

@@ -1,7 +1,7 @@
 //! Synchronized Vulkan operator microbenchmarks.
 //! Set IRO_VULKAN_NO_MMA=1 to compare the generic path on the same hardware.
 use anyhow::Result;
-use iro_gpu::Op;
+use iro_gpu::{Dtype, Op};
 use std::time::Instant;
 fn main() -> Result<()> {
     let mut g = iro_vulkan::open(0)?;
@@ -32,26 +32,26 @@ fn main() -> Result<()> {
         m,
         n,
         k,
-        bf16: true,
+        dtype: Dtype::Bf16,
     });
     let large = [
         Op::Linear {
             m: 600,
             n: 1280,
             k: 1280,
-            bf16: true,
+            dtype: Dtype::Bf16,
         },
         Op::Linear {
             m: 3000,
             n: 1280,
             k: 1280,
-            bf16: true,
+            dtype: Dtype::Bf16,
         },
         Op::Linear {
             m: 4096,
             n: 192,
             k: 1344,
-            bf16: false,
+            dtype: Dtype::F32,
         },
         Op::Attn {
             rows: 600,
@@ -70,7 +70,7 @@ fn main() -> Result<()> {
         m,
         n: 3680,
         k: 1280,
-        bf16: true,
+        dtype: Dtype::Bf16,
     });
     let repeat = if short { 32 } else { 1 };
     for op in if mlp {
@@ -81,7 +81,9 @@ fn main() -> Result<()> {
         large
     } {
         let (b, c, len) = match op {
-            Op::Linear { bf16, m, n, .. } => (if bf16 { packed } else { w }, 0, m * n),
+            Op::Linear { dtype, m, n, .. } => {
+                (if dtype.is_packed() { packed } else { w }, 0, m * n)
+            }
             Op::Attn { rows, heads, .. } => (w, c, rows * heads * 64),
             _ => unreachable!(),
         };

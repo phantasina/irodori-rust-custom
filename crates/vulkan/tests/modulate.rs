@@ -1,5 +1,5 @@
 use anyhow::{ensure, Result};
-use iro_gpu::{Backend, Op};
+use iro_gpu::{Backend, Dtype, Op};
 
 #[test]
 #[ignore = "requires a scheduled BF16 Vulkan GPU"]
@@ -30,7 +30,7 @@ fn adaln_projection_replay() -> Result<()> {
                     m,
                     n: D,
                     k: D,
-                    bf16: true,
+                    dtype: Dtype::Bf16,
                 },
                 projected,
                 normalized,

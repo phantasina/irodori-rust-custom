@@ -2,7 +2,7 @@
 //! Use a capture_rf.py --rf-mlp 0 directory. The three projections and
 //! the gate are independent, so early deviations cannot hide later errors.
 use anyhow::{ensure, Context, Result};
-use iro_gpu::{Backend, Id, Op};
+use iro_gpu::{Backend, Dtype, Id, Op};
 use std::{fs, path::Path, time::Instant};
 
 fn upload(g: &mut dyn Backend, values: &[u8]) -> Result<Id> {
@@ -97,7 +97,7 @@ fn compare(
                     m,
                     n,
                     k,
-                    bf16: true,
+                    dtype: Dtype::Bf16,
                 },
                 out,
                 input,
