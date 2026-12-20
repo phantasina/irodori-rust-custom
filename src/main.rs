@@ -4,6 +4,7 @@ use irodori::{
     audio,
     engine::{devices, Engine, Reference, Request},
 };
+use iro_weights::lora::load_lora_deltas;
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 #[derive(Parser)]
@@ -13,6 +14,9 @@ struct Opt {
     backend: Option<String>,
     #[arg(long, global = true)]
     models: Option<PathBuf>,
+    /// Path to a LoRA adapter directory containing adapter_config.json and adapter_model.safetensors.
+    #[arg(long, global = true)]
+    lora_adapter: Option<PathBuf>,
     #[arg(long, global = true, default_value_t = 0)]
     device: usize,
     #[arg(long,global=true,value_parser=["fp32","bf16","fp16"])]
@@ -176,6 +180,39 @@ fn main() -> Result<()> {
         "setup {:.2} ms (weights loaded on demand), decoder math {decoder}",
         e.setup_ms
     );
+    if let Some(dir) = &o.lora_adapter {
+        ensure!(
+            dir.is_dir(),
+            "--lora-adapter must be a directory: {}",
+            dir.display()
+        );
+        let cfg_path = dir.join("adapter_config.json");
+        let cfg_bytes = fs::read(&cfg_path)
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", cfg_path.display()))?;
+        let cfg: Value = serde_json::from_slice(&cfg_bytes)
+            .map_err(|e| anyhow::anyhow!("parse {}: {e}", cfg_path.display()))?;
+        let r = cfg
+            .get("r")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| anyhow::anyhow!("adapter_config.json missing numeric r"))?;
+        let alpha = cfg
+            .get("lora_alpha")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| anyhow::anyhow!("adapter_config.json missing numeric lora_alpha"))?;
+        ensure!(r > 0.0, "adapter_config.json r must be > 0");
+        let scale = (alpha / r) as f32;
+        let weights_path = dir.join("adapter_model.safetensors");
+        let set = load_lora_deltas(&weights_path, scale)
+            .map_err(|e| anyhow::anyhow!("load {}: {e}", weights_path.display()))?;
+        let n_deltas = set.deltas.len();
+        let n_overrides = set.overrides.len();
+        let n_ignored = set.ignored_tensors.len();
+        e.set_lora(set)?;
+        eprintln!(
+            "lora {}: r={r} alpha={alpha} scale={scale:.4} deltas={n_deltas} overrides={n_overrides} ignored={n_ignored}",
+            dir.display()
+        );
+    }
     match o.command {
         Action::Devices => unreachable!(),
         Action::Synthesize {
