@@ -3,11 +3,11 @@
 //! phrase and releases the worker before encoding and network I/O.
 use crate::stream;
 use anyhow::{bail, ensure, Context, Result};
+use iro_weights::lora::load_lora_deltas;
 use irodori::{
     audio,
     engine::{devices, Engine, Reference, Request},
 };
-use iro_weights::lora::load_lora_deltas;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -58,7 +58,8 @@ struct Job {
 /// Read scale = lora_alpha / r from `<dir>/adapter_config.json`.
 fn read_lora_scale(dir: &Path) -> Result<f32> {
     let cfg_path = dir.join("adapter_config.json");
-    let bytes = fs::read(&cfg_path).map_err(|e| anyhow::anyhow!("read {}: {e}", cfg_path.display()))?;
+    let bytes =
+        fs::read(&cfg_path).map_err(|e| anyhow::anyhow!("read {}: {e}", cfg_path.display()))?;
     let cfg: Value = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow::anyhow!("parse {}: {e}", cfg_path.display()))?;
     let r = cfg
@@ -171,9 +172,7 @@ impl State {
             bail!("Inference queue full");
         }
         match admission.recv_timeout(self.timeout) {
-            Ok(()) => {
-                rx.recv().context("Inference worker stopped")?
-            }
+            Ok(()) => rx.recv().context("Inference worker stopped")?,
             Err(mpsc::RecvTimeoutError::Timeout) => bail!("Inference queue timeout"),
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Inference worker stopped"),
         }
@@ -252,15 +251,15 @@ impl State {
             let voices = fs::read(dir.join("voices.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| {
-                    v.as_object()
-                        .map(|o| o.keys().cloned().collect::<Vec<_>>())
-                })
+                .and_then(|v| v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()))
                 .unwrap_or_default();
             let cfg = fs::read(dir.join("lora").join("adapter_config.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-            let r = cfg.as_ref().and_then(|c| c.get("r")).and_then(Value::as_f64);
+            let r = cfg
+                .as_ref()
+                .and_then(|c| c.get("r"))
+                .and_then(Value::as_f64);
             let alpha = cfg
                 .as_ref()
                 .and_then(|c| c.get("lora_alpha"))
@@ -694,7 +693,8 @@ fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<R
     let mut references = refs(&body, local)?;
     if let Some(id) = &lora_id {
         ensure!(
-            id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            id.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
             "invalid lora_id"
         );
         let root = state
@@ -762,8 +762,7 @@ fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<R
                     None
                 }
             });
-        let use_default =
-            route != NATIVE && references.is_none() && !flag(&body["voice_caption"]);
+        let use_default = route != NATIVE && references.is_none() && !flag(&body["voice_caption"]);
         if name.is_some() || use_default {
             let name = name.unwrap_or(&state.default_voice);
             let profiles = voices(&state.voice_dir);

@@ -193,7 +193,12 @@ fn compute() -> Result<()> {
                 .collect::<Vec<_>>();
             check(
                 g,
-                Op::Linear { m, n, k, dtype: if bf16 { Dtype::Bf16 } else { Dtype::F32 } },
+                Op::Linear {
+                    m,
+                    n,
+                    k,
+                    dtype: if bf16 { Dtype::Bf16 } else { Dtype::F32 },
+                },
                 &x,
                 if bf16 { &packed } else { &w },
                 &bias,
@@ -202,7 +207,19 @@ fn compute() -> Result<()> {
             if bf16 {
                 g.set_bf16(true);
                 let low: Vec<_> = expected.iter().copied().map(bf).collect();
-                check(g, Op::Linear { m, n, k, dtype: Dtype::Bf16 }, &x, &packed, &bias, &low)?;
+                check(
+                    g,
+                    Op::Linear {
+                        m,
+                        n,
+                        k,
+                        dtype: Dtype::Bf16,
+                    },
+                    &x,
+                    &packed,
+                    &bias,
+                    &low,
+                )?;
                 g.set_bf16(false);
             }
         }

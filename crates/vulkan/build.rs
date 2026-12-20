@@ -6,7 +6,10 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let compiler = env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
     let mut native_f16 = [false, false];
-    for (name, compiled) in ["mma_f16.comp", "mma16_f16.comp"].into_iter().zip(native_f16.iter_mut()) {
+    for (name, compiled) in ["mma_f16.comp", "mma16_f16.comp"]
+        .into_iter()
+        .zip(native_f16.iter_mut())
+    {
         // Never let a failed or skipped compilation reuse a previous build's SPV.
         let dest = out.join(name).with_extension("spv");
         let _ = fs::remove_file(&dest);

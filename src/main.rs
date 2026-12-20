@@ -1,10 +1,10 @@
 use anyhow::{ensure, Result};
 use clap::{Parser, Subcommand};
+use iro_weights::lora::load_lora_deltas;
 use irodori::{
     audio,
     engine::{devices, Engine, Reference, Request},
 };
-use iro_weights::lora::load_lora_deltas;
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 #[derive(Parser)]
@@ -190,8 +190,8 @@ fn main() -> Result<()> {
             dir.display()
         );
         let cfg_path = dir.join("adapter_config.json");
-        let cfg_bytes = fs::read(&cfg_path)
-            .map_err(|e| anyhow::anyhow!("read {}: {e}", cfg_path.display()))?;
+        let cfg_bytes =
+            fs::read(&cfg_path).map_err(|e| anyhow::anyhow!("read {}: {e}", cfg_path.display()))?;
         let cfg: Value = serde_json::from_slice(&cfg_bytes)
             .map_err(|e| anyhow::anyhow!("parse {}: {e}", cfg_path.display()))?;
         let r = cfg

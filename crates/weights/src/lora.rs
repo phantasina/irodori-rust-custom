@@ -298,9 +298,7 @@ pub fn compute_delta(
             }
             let value = scale * acc;
             if !value.is_finite() {
-                return Err(LoraError::NonFinite(format!(
-                    "delta[{i},{j}] is {value}"
-                )));
+                return Err(LoraError::NonFinite(format!("delta[{i},{j}] is {value}")));
             }
             out[i * in_dim + j] = value;
         }
@@ -377,10 +375,7 @@ pub fn load_lora_deltas(path: &Path, scale: f32) -> Result<LoraDeltaSet, LoraErr
                     slots[i] = Some(r);
                 }
             }
-            slots
-                .into_iter()
-                .map(|s| s.expect("slot filled"))
-                .collect()
+            slots.into_iter().map(|s| s.expect("slot filled")).collect()
         })
     };
     // Preserve the original serial error priority: lowest pair index first.
@@ -462,10 +457,7 @@ mod tests {
         assert_eq!(pairs[0].base, "blocks.0.attn");
 
         let orphan = ["only.lora_A.weight"];
-        assert!(matches!(
-            classify(&orphan),
-            Err(LoraError::MissingPair(_))
-        ));
+        assert!(matches!(classify(&orphan), Err(LoraError::MissingPair(_))));
     }
 
     #[test]
@@ -568,11 +560,7 @@ mod tests {
         assert_eq!(set.deltas[0].data, vec![7.0, 10.0, 15.0, 22.0]);
 
         // Overrides sorted by base_name; raw bytes preserved.
-        let names: Vec<&str> = set
-            .overrides
-            .iter()
-            .map(|o| o.base_name.as_str())
-            .collect();
+        let names: Vec<&str> = set.overrides.iter().map(|o| o.base_name.as_str()).collect();
         assert_eq!(
             names,
             vec![
@@ -631,7 +619,10 @@ mod tests {
         assert_eq!(set.deltas.len(), 8);
         let names: Vec<&str> = set.deltas.iter().map(|d| d.base_name.as_str()).collect();
         let expected: Vec<String> = (0..8).map(|i| format!("blocks.{i}")).collect();
-        assert_eq!(names, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(
+            names,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
         for delta in &set.deltas {
             assert_eq!(delta.shape, vec![2, 2]);
             assert_eq!(delta.data, vec![14.0, 20.0, 30.0, 44.0]);

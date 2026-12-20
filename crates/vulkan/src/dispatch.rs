@@ -350,7 +350,11 @@ impl Grid {
                 check(
                     elements(&[m, n])?,
                     elements(&[m, k])?,
-                    if dtype.is_packed() { weights.div_ceil(2) } else { weights },
+                    if dtype.is_packed() {
+                        weights.div_ceil(2)
+                    } else {
+                        weights
+                    },
                     if c > 0 { n } else { 0 },
                 )?;
                 let fp16 = (dtype == Dtype::F16) as usize;
@@ -359,14 +363,36 @@ impl Grid {
                     return Self::new(
                         GEMV,
                         [x, y, 1],
-                        &[m, n, k, dtype.is_packed() as usize, (c > 0) as usize, 0, 0, 0, 0, fp16],
+                        &[
+                            m,
+                            n,
+                            k,
+                            dtype.is_packed() as usize,
+                            (c > 0) as usize,
+                            0,
+                            0,
+                            0,
+                            0,
+                            fp16,
+                        ],
                     );
                 }
                 let [y, z] = split(m.div_ceil(32));
                 Self::new(
                     2,
                     [n.div_ceil(64), y, z],
-                    &[m, n, k, dtype.is_packed() as usize, (c > 0) as usize, 0, 0, 0, 0, fp16],
+                    &[
+                        m,
+                        n,
+                        k,
+                        dtype.is_packed() as usize,
+                        (c > 0) as usize,
+                        0,
+                        0,
+                        0,
+                        0,
+                        fp16,
+                    ],
                 )
             }
             Attn {
@@ -706,7 +732,12 @@ fn upsample_shape_guards() {
 #[test]
 fn mlp_shape_guards() {
     let grid = |m, n, k, dtype: Dtype| {
-        let bytes = [4 * m * n, 4 * m * k, (if dtype.is_packed() { 2 } else { 4 }) * n * k, 0];
+        let bytes = [
+            4 * m * n,
+            4 * m * k,
+            (if dtype.is_packed() { 2 } else { 4 }) * n * k,
+            0,
+        ];
         let op = Op::Linear { m, n, k, dtype };
         for i in 0..3 {
             let mut short = bytes;

@@ -224,10 +224,7 @@ fn resolve_overlay<'a>(
     active: &'a ActiveLora,
 ) -> Result<std::borrow::Cow<'a, [u8]>> {
     if let Some(over) = active.find_override(name) {
-        ensure!(
-            over.dtype == LoraDtype::F32,
-            "non-F32 LoRA override {name}"
-        );
+        ensure!(over.dtype == LoraDtype::F32, "non-F32 LoRA override {name}");
         ensure!(
             over.shape.as_slice() == base_shape,
             "LoRA override shape {name}"
@@ -1356,11 +1353,7 @@ mod lora_tests {
                     vec![1.0, 0.0, 0.0, 1.0],
                     vec![2, 2],
                 ),
-                delta(
-                    "blocks.0.mlp.w1",
-                    vec![0.5, 0.5, 0.5, 0.5],
-                    vec![2, 2],
-                ),
+                delta("blocks.0.mlp.w1", vec![0.5, 0.5, 0.5, 0.5], vec![2, 2]),
             ],
             overrides: vec![
                 over(
@@ -1470,13 +1463,8 @@ mod lora_tests {
         let lora = sample();
         let base = f32_bytes(&[1.0, 2.0, 3.0]);
         // bracket_codes is I8, so an F32 base must reject it.
-        let err = resolve_overlay(
-            "duration_predictor.bracket_codes",
-            &base,
-            &[3],
-            &lora,
-        )
-        .expect_err("dtype rejected");
+        let err = resolve_overlay("duration_predictor.bracket_codes", &base, &[3], &lora)
+            .expect_err("dtype rejected");
         assert!(err.to_string().contains("non-F32 LoRA override"));
     }
 
@@ -1484,8 +1472,13 @@ mod lora_tests {
     fn resolve_overlay_override_shape_rejected() {
         let lora = sample();
         let base = f32_bytes(&[1.0, 2.0]);
-        let err = resolve_overlay("duration_predictor.token_input_proj.weight", &base, &[2], &lora)
-            .expect_err("shape rejected");
+        let err = resolve_overlay(
+            "duration_predictor.token_input_proj.weight",
+            &base,
+            &[2],
+            &lora,
+        )
+        .expect_err("shape rejected");
         assert!(err.to_string().contains("LoRA override shape"));
     }
 
@@ -1520,8 +1513,7 @@ mod lora_tests {
     fn resolve_overlay_miss_returns_base() {
         let lora = sample();
         let base = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
-        let out = resolve_overlay("blocks.0.mlp.w3.weight", &base, &[2, 2], &lora)
-            .expect("miss");
+        let out = resolve_overlay("blocks.0.mlp.w3.weight", &base, &[2, 2], &lora).expect("miss");
         assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
         assert_eq!(out.as_ref(), base.as_slice());
     }

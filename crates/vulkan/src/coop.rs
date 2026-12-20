@@ -94,8 +94,8 @@ pub unsafe fn create(
     let mut bf = BfloatFeatures::new(vk::TRUE);
     let mut mat =
         vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
-    let mut vk11 = vk::PhysicalDeviceVulkan11Features::default()
-        .storage_buffer16_bit_access(storage_16bit);
+    let mut vk11 =
+        vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(storage_16bit);
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
         .shader_float16(true)
         .vulkan_memory_model(true);

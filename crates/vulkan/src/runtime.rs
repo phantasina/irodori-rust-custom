@@ -19,8 +19,8 @@ mod residual;
 mod tail;
 use super::dispatch::{
     dit_interval, parallel_down, ATTN_KV, ATTN_XE, CONV_PACK, CONV_XE, ENCODER_K16, GEMM_F16,
-    GEMM_F16_DOT2, GEMV_F16, PACK_KV, RF_K8, RF_PACK, RF_TILED, SHORT_DOWN, SHORT_GATE,
-    SHORT_PROJ, SPLIT6, TILED_GATE, TILED_PROJ, VAE7, VAE_LINEAR, VAE_RES1, VAE_RES7,
+    GEMM_F16_DOT2, GEMV_F16, PACK_KV, RF_K8, RF_PACK, RF_TILED, SHORT_DOWN, SHORT_GATE, SHORT_PROJ,
+    SPLIT6, TILED_GATE, TILED_PROJ, VAE7, VAE_LINEAR, VAE_RES1, VAE_RES7,
 };
 use graph::{Node, Replay};
 
@@ -178,8 +178,8 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
         } else if adapter.props.api_version >= vk::API_VERSION_1_2 {
             let mut vk11 = vk::PhysicalDeviceVulkan11Features::default()
                 .storage_buffer16_bit_access(adapter.storage_16bit);
-            let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
-                .shader_float16(adapter.shader_fp16);
+            let mut vk12 =
+                vk::PhysicalDeviceVulkan12Features::default().shader_float16(adapter.shader_fp16);
             let mut dot2 = MixedFloatDotProductFeaturesValve::new(if adapter.fp16_dot2 {
                 vk::TRUE
             } else {
@@ -194,9 +194,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
                 info = info.push_next(&mut vk12);
             }
             if adapter.fp16_dot2 {
-                info = info
-                    .enabled_extension_names(&dot2_ext)
-                    .push_next(&mut dot2);
+                info = info.enabled_extension_names(&dot2_ext).push_next(&mut dot2);
             }
             instance.raw.create_device(adapter.gpu, &info, None)?
         } else {
@@ -456,9 +454,7 @@ impl Vulkan {
                 || (matches!(i, GEMM_F16 | GEMV_F16)
                     && (!self.adapter.native_fp16 || bytes.is_empty()))
                 || (i == GEMM_F16_DOT2
-                    && (!self.adapter.native_fp16
-                        || !self.adapter.fp16_dot2
-                        || bytes.is_empty()))
+                    && (!self.adapter.native_fp16 || !self.adapter.fp16_dot2 || bytes.is_empty()))
                 || (i == RF_K8 && !(xe_long && self.tiled_rf))
                 || (i == SHUFFLE && !self.adapter.shuffle)
                 || (i == NORM64 && !self.norm64)
@@ -1789,31 +1785,31 @@ impl Backend for Vulkan {
         ) {
             grid.constants[8] = self.round_linear as u32;
         }
-            if let Op::Linear {
-                m,
-                n,
-                k,
-                dtype: Dtype::F16,
-                ..
-            } = op
+        if let Op::Linear {
+            m,
+            n,
+            k,
+            dtype: Dtype::F16,
+            ..
+        } = op
         {
             if self.fp16 && self.adapter.native_fp16 {
                 grid.constants[5] = self.round_linear as u32;
-        if grid.shader == super::dispatch::GEMV
-            && self.pipelines[GEMV_F16] != vk::Pipeline::null()
-        {
-            grid.shader = GEMV_F16;
-        } else if grid.shader == 2
-            && self.adapter.fp16_dot2
-            && k % 4 == 0
-            && self.pipelines[GEMM_F16_DOT2] != vk::Pipeline::null()
-        {
-            let blocks = m.div_ceil(64);
-            let z = blocks.div_ceil(65535).max(1);
-            let y = blocks.div_ceil(z);
-            grid.shader = GEMM_F16_DOT2;
-            grid.groups = [n.div_ceil(64) as u32, y as u32, z as u32];
-        } else if grid.shader == 2 && self.pipelines[GEMM_F16] != vk::Pipeline::null() {
+                if grid.shader == super::dispatch::GEMV
+                    && self.pipelines[GEMV_F16] != vk::Pipeline::null()
+                {
+                    grid.shader = GEMV_F16;
+                } else if grid.shader == 2
+                    && self.adapter.fp16_dot2
+                    && k % 4 == 0
+                    && self.pipelines[GEMM_F16_DOT2] != vk::Pipeline::null()
+                {
+                    let blocks = m.div_ceil(64);
+                    let z = blocks.div_ceil(65535).max(1);
+                    let y = blocks.div_ceil(z);
+                    grid.shader = GEMM_F16_DOT2;
+                    grid.groups = [n.div_ceil(64) as u32, y as u32, z as u32];
+                } else if grid.shader == 2 && self.pipelines[GEMM_F16] != vk::Pipeline::null() {
                     let blocks = m.div_ceil(64);
                     let z = blocks.div_ceil(65535).max(1);
                     let y = blocks.div_ceil(z);
