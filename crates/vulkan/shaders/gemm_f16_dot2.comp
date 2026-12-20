@@ -1,0 +1,92 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+// RDNA 2 (VK_VALVE_shader_mixed_float_dot_product) GEMM: 64x64 tile, K_TILE=32
+// (16 f16vec2 pairs), native f16vec2 SSBO loads (no unpackHalf2x16 round-trip).
+// SMEM: X[16][65] + W[16][65] f16vec2 = 8320 B (<= 32 KiB).
+// Dispatched only when k % 4 == 0.
+spirv_instruction(
+    extensions = ["SPV_VALVE_mixed_float_dot_product"],
+    capabilities = [6912],
+    id = 6916
+)
+float v_dot2_f32_f16(f16vec2 a, f16vec2 b, float acc);
+
+layout(local_size_x=16,local_size_y=8) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { float a[]; };
+layout(set=0,binding=2,std430) readonly buffer B { f16vec2 b2[]; };
+layout(set=0,binding=3,std430) readonly buffer C { float c[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+
+shared f16vec2 X[16][65];
+shared f16vec2 W[16][65];
+
+void main(){
+    uint m=p[0],n=p[1],k=p[2];
+    uint tileRow=(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z)*64u;
+    uint tileCol=gl_WorkGroupID.x*64u;
+    if(tileRow>=m || (k&3u)!=0u) return;
+    uint lane=gl_LocalInvocationIndex,tx=gl_LocalInvocationID.x,ty=gl_LocalInvocationID.y;
+
+    vec4 acc[8];
+    [[unroll]] for(uint r=0u;r<8u;r++) acc[r]=vec4(0.0);
+
+    for(uint q=0u;q<k;q+=32u) {
+        [[unroll]] for(uint i=0u;i<4u;i++) {
+            uint idx=lane+i*128u;
+            uint z=idx>>3;
+            uint j4=idx&7u;
+            uint j=j4<<2;
+            uint pair=j4<<1;
+            uint gr=tileRow+z,gc=tileCol+z;
+
+            if(gr<m && q+j<k) {
+                uint xOff=gr*k+q+j;
+                vec4 v=vec4(a[xOff],a[xOff+1u],a[xOff+2u],a[xOff+3u]);
+                X[pair][z]=f16vec2(float16_t(v.x),float16_t(v.y));
+                X[pair+1u][z]=f16vec2(float16_t(v.z),float16_t(v.w));
+            } else {
+                X[pair][z]=f16vec2(float16_t(0.0),float16_t(0.0));
+                X[pair+1u][z]=f16vec2(float16_t(0.0),float16_t(0.0));
+            }
+            if(gc<n && q+j<k) {
+                uint wOff=(gc*k+q+j)>>1;
+                W[pair][z]=b2[wOff];
+                W[pair+1u][z]=b2[wOff+1u];
+            } else {
+                W[pair][z]=f16vec2(float16_t(0.0),float16_t(0.0));
+                W[pair+1u][z]=f16vec2(float16_t(0.0),float16_t(0.0));
+            }
+        }
+        barrier();
+
+        [[unroll]] for(uint t=0u;t<16u;t++) {
+            f16vec2 w0=W[t][tx],w1=W[t][tx+16u],w2=W[t][tx+32u],w3=W[t][tx+48u];
+            [[unroll]] for(uint r=0u;r<8u;r++) {
+                f16vec2 x=X[t][ty+8u*r];
+                acc[r][0]=v_dot2_f32_f16(x,w0,acc[r][0]);
+                acc[r][1]=v_dot2_f32_f16(x,w1,acc[r][1]);
+                acc[r][2]=v_dot2_f32_f16(x,w2,acc[r][2]);
+                acc[r][3]=v_dot2_f32_f16(x,w3,acc[r][3]);
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for(uint j=0u;j<4u;j++) {
+        uint col=tileCol+tx+16u*j;
+        if(col>=n) continue;
+        float bias=p[4]==0u?0.0:c[col];
+        [[unroll]] for(uint r=0u;r<8u;r++) {
+            uint row=tileRow+ty+8u*r;
+            if(row<m) {
+                float val=p[6]!=0u?float(float16_t(acc[r][j])):acc[r][j];
+                float z=val+bias;
+                y[row*n+col]=p[5]!=0u?float(float16_t(z)):z;
+            }
+        }
+    }
+}

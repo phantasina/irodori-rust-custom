@@ -1,6 +1,35 @@
 use anyhow::{Context, Result};
 use ash::{vk, Entry};
 
+#[repr(C)]
+pub(super) struct MixedFloatDotProductFeaturesValve {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    shader_mixed_float_dot_product_float16_acc_float32: vk::Bool32,
+    shader_mixed_float_dot_product_float16_acc_float16: vk::Bool32,
+    shader_mixed_float_dot_product_bfloat16_acc: vk::Bool32,
+    shader_mixed_float_dot_product_float8_acc_float32: vk::Bool32,
+}
+
+impl MixedFloatDotProductFeaturesValve {
+    pub(super) fn new(float16_acc_float32: vk::Bool32) -> Self {
+        Self {
+            s_type: vk::StructureType::from_raw(1000673000),
+            p_next: std::ptr::null_mut(),
+            shader_mixed_float_dot_product_float16_acc_float32: float16_acc_float32,
+            shader_mixed_float_dot_product_float16_acc_float16: vk::FALSE,
+            shader_mixed_float_dot_product_bfloat16_acc: vk::FALSE,
+            shader_mixed_float_dot_product_float8_acc_float32: vk::FALSE,
+        }
+    }
+}
+
+unsafe impl vk::TaggedStructure for MixedFloatDotProductFeaturesValve {
+    const STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1000673000);
+}
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for MixedFloatDotProductFeaturesValve {}
+unsafe impl vk::ExtendsDeviceCreateInfo for MixedFloatDotProductFeaturesValve {}
+
 pub(super) struct Instance {
     pub entry: Entry,
     pub raw: ash::Instance,
@@ -100,6 +129,19 @@ impl Instance {
                 let native_fp16 = storage_16bit
                     && shader_fp16
                     && std::env::var_os("IRO_VULKAN_NO_NATIVE_FP16").is_none();
+                let fp16_dot2 = if native_fp16
+                    && supported("VK_VALVE_shader_mixed_float_dot_product")
+                    && std::env::var_os("IRO_VULKAN_NO_FP16_DOT2").is_none()
+                {
+                    let mut dot2 = MixedFloatDotProductFeaturesValve::new(vk::FALSE);
+                    instance.get_physical_device_features2(
+                        gpu,
+                        &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut dot2),
+                    );
+                    dot2.shader_mixed_float_dot_product_float16_acc_float32 != 0
+                } else {
+                    false
+                };
                 let mem = instance.get_physical_device_memory_properties(gpu);
                 let bytes: u64 = mem
                     .memory_heaps_as_slice()
@@ -130,7 +172,7 @@ impl Instance {
                         "vk_pci vendor={:#06x} device={:#06x}",
                         props.vendor_id, props.device_id
                     );
-                    eprintln!("vk_caps {info} family={family} timestamp_bits={} ns_per_tick={} shared_limit={} max_storage={} subgroup_ops={:?} native_fp16={native_fp16} mma={mma} fp16_mma={fp16_mma}", queue.timestamp_valid_bits, props.limits.timestamp_period, props.limits.max_compute_shared_memory_size, props.limits.max_storage_buffer_range, subgroup.supported_operations);
+                    eprintln!("vk_caps {info} family={family} timestamp_bits={} ns_per_tick={} shared_limit={} max_storage={} subgroup_ops={:?} native_fp16={native_fp16} fp16_dot2={fp16_dot2} mma={mma} fp16_mma={fp16_mma}", queue.timestamp_valid_bits, props.limits.timestamp_period, props.limits.max_compute_shared_memory_size, props.limits.max_storage_buffer_range, subgroup.supported_operations);
                     for name in [
                         "VK_KHR_cooperative_matrix",
                         "VK_NV_cooperative_matrix2",
@@ -169,8 +211,8 @@ impl Instance {
                         features = features.push_next(&mut query);
                     }
                     instance.get_physical_device_features2(gpu, &mut features);
-                    eprintln!("vk_features subgroupSizeControl={} bufferDeviceAddress={} synchronization2={} performanceCounterQueryPools={} shaderFloat16={} shaderInt8={} storageBuffer16BitAccess={} maxComputeSharedMemorySize={} native_fp16={} mma={} fp16_mma={}",
-                        size.subgroup_size_control,address.buffer_device_address,sync.synchronization2,query.performance_counter_query_pools,u32::from(shader_fp16),u32::from(shader_int8),u32::from(storage_16bit),props.limits.max_compute_shared_memory_size,native_fp16,mma,fp16_mma);
+                    eprintln!("vk_features subgroupSizeControl={} bufferDeviceAddress={} synchronization2={} performanceCounterQueryPools={} shaderFloat16={} shaderInt8={} storageBuffer16BitAccess={} maxComputeSharedMemorySize={} native_fp16={} fp16_dot2={} mma={} fp16_mma={}",
+                        size.subgroup_size_control,address.buffer_device_address,sync.synchronization2,query.performance_counter_query_pools,u32::from(shader_fp16),u32::from(shader_int8),u32::from(storage_16bit),props.limits.max_compute_shared_memory_size,native_fp16,fp16_dot2,mma,fp16_mma);
                     if supported("VK_KHR_cooperative_matrix") {
                         let ext =
                             ash::khr::cooperative_matrix::Instance::new(&self.entry, instance);
@@ -225,6 +267,7 @@ impl Instance {
                     storage_16bit,
                     shader_fp16,
                     native_fp16,
+                    fp16_dot2,
                     has_budget: supported("VK_EXT_memory_budget"),
                 });
             }
@@ -249,6 +292,7 @@ pub(super) struct Adapter {
     pub storage_16bit: bool,
     pub shader_fp16: bool,
     pub native_fp16: bool,
+    pub fp16_dot2: bool,
     pub gpu: vk::PhysicalDevice,
     pub family: u32,
     pub props: vk::PhysicalDeviceProperties,

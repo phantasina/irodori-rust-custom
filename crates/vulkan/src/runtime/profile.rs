@@ -79,6 +79,7 @@ pub(super) fn label(grid: &Grid, shapes: bool) -> String {
         2 => "gemm_fp32",
         crate::dispatch::GEMM_F16 => "gemm_f16",
         crate::dispatch::GEMV_F16 => "gemv_f16",
+        crate::dispatch::GEMM_F16_DOT2 => "gemm_f16_dot2",
         3 => "attention",
         crate::dispatch::GEMV if p[8] != 0 => "modulation_gemv",
         crate::dispatch::GEMV => "gemv",

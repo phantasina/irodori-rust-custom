@@ -50,7 +50,8 @@ pub const PACK_KV: usize = 48;
 pub const ATTN_KV: usize = 49;
 pub const GEMM_F16: usize = 50;
 pub const GEMV_F16: usize = 51;
-pub const SHADERS: [&[u8]; 52] = [
+pub const GEMM_F16_DOT2: usize = 52;
+pub const SHADERS: [&[u8]; 53] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -103,6 +104,7 @@ pub const SHADERS: [&[u8]; 52] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemv_f16.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16_dot2.spv")),
 ];
 pub struct Grid {
     pub shader: usize,

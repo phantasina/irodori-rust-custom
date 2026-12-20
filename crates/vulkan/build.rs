@@ -27,6 +27,22 @@ fn main() {
             );
         }
     }
+    let dot2 = out.join("gemm_f16_dot2.spv");
+    let _ = fs::remove_file(&dot2);
+    let dot2_result = Command::new(&compiler)
+        .args(["-V", "--target-env", "vulkan1.2", "-o"])
+        .arg(&dot2)
+        .arg(PathBuf::from("shaders").join("gemm_f16_dot2.comp"))
+        .status();
+    if !matches!(&dot2_result, Ok(status) if status.success())
+        || !fs::metadata(&dot2).is_ok_and(|meta| meta.len() > 0)
+    {
+        let _ = fs::remove_file(&dot2);
+        fs::write(&dot2, []).unwrap();
+        println!(
+            "cargo:warning=gemm_f16_dot2.comp unavailable with this GLSL compiler; writing empty SPV"
+        );
+    }
     for entry in fs::read_dir("shaders").unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|p| p.to_str()) != Some("comp") {
@@ -47,7 +63,10 @@ fn main() {
             || path.ends_with("mlp_cta.comp")
             || path.ends_with("attn_proj.comp")
             || path.ends_with("attention_mma.comp");
-        if path.ends_with("mma_f16.comp") || path.ends_with("mma16_f16.comp") {
+        if path.ends_with("mma_f16.comp")
+            || path.ends_with("mma16_f16.comp")
+            || path.ends_with("gemm_f16_dot2.comp")
+        {
             continue;
         }
         let api = if mma { "vulkan1.2" } else { "vulkan1.1" };

@@ -1,5 +1,5 @@
 use super::{
-    device::{Adapter, Instance},
+    device::{Adapter, Instance, MixedFloatDotProductFeaturesValve},
     dispatch::{
         Grid, ADALN, ADALN_PACK, ATTN_GATE, ATTN_INPUT, ATTN_NORM, ATTN_PROJ, CONV96, EFFICIENT,
         ELEMENT, FMA_MLP, JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO, NORM, NORM64,
@@ -19,8 +19,8 @@ mod residual;
 mod tail;
 use super::dispatch::{
     dit_interval, parallel_down, ATTN_KV, ATTN_XE, CONV_PACK, CONV_XE, ENCODER_K16, GEMM_F16,
-    GEMV_F16, PACK_KV, RF_K8, RF_PACK, RF_TILED, SHORT_DOWN, SHORT_GATE, SHORT_PROJ, SPLIT6,
-    TILED_GATE, TILED_PROJ, VAE7, VAE_LINEAR, VAE_RES1, VAE_RES7,
+    GEMM_F16_DOT2, GEMV_F16, PACK_KV, RF_K8, RF_PACK, RF_TILED, SHORT_DOWN, SHORT_GATE,
+    SHORT_PROJ, SPLIT6, TILED_GATE, TILED_PROJ, VAE7, VAE_LINEAR, VAE_RES1, VAE_RES7,
 };
 use graph::{Node, Replay};
 
@@ -168,6 +168,11 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             None
         };
         adapter.mma = fast.is_some();
+        if adapter.mma {
+            // The cooperative-matrix device path does not enable this
+            // independent extension, so retain its existing pipeline set.
+            adapter.fp16_dot2 = false;
+        }
         let dev = if let Some(dev) = fast {
             dev
         } else if adapter.props.api_version >= vk::API_VERSION_1_2 {
@@ -175,6 +180,12 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
                 .storage_buffer16_bit_access(adapter.storage_16bit);
             let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
                 .shader_float16(adapter.shader_fp16);
+            let mut dot2 = MixedFloatDotProductFeaturesValve::new(if adapter.fp16_dot2 {
+                vk::TRUE
+            } else {
+                vk::FALSE
+            });
+            let dot2_ext = [c"VK_VALVE_shader_mixed_float_dot_product".as_ptr()];
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
             if adapter.storage_16bit {
                 info = info.push_next(&mut vk11);
@@ -182,21 +193,41 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             if adapter.shader_fp16 {
                 info = info.push_next(&mut vk12);
             }
+            if adapter.fp16_dot2 {
+                info = info
+                    .enabled_extension_names(&dot2_ext)
+                    .push_next(&mut dot2);
+            }
             instance.raw.create_device(adapter.gpu, &info, None)?
         } else {
             let mut storage16 = vk::PhysicalDevice16BitStorageFeatures::default()
                 .storage_buffer16_bit_access(adapter.storage_16bit);
             let mut float16 = vk::PhysicalDeviceShaderFloat16Int8Features::default()
                 .shader_float16(adapter.shader_fp16);
-            let exts = [c"VK_KHR_shader_float16_int8".as_ptr()];
+            let mut dot2 = MixedFloatDotProductFeaturesValve::new(if adapter.fp16_dot2 {
+                vk::TRUE
+            } else {
+                vk::FALSE
+            });
+            let mut exts = Vec::new();
+            if adapter.shader_fp16 {
+                exts.push(c"VK_KHR_shader_float16_int8".as_ptr());
+            }
+            if adapter.fp16_dot2 {
+                exts.push(c"VK_VALVE_shader_mixed_float_dot_product".as_ptr());
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
             if adapter.storage_16bit {
                 info = info.push_next(&mut storage16);
             }
             if adapter.shader_fp16 {
-                info = info
-                    .enabled_extension_names(&exts)
-                    .push_next(&mut float16);
+                info = info.push_next(&mut float16);
+            }
+            if !exts.is_empty() {
+                info = info.enabled_extension_names(&exts);
+            }
+            if adapter.fp16_dot2 {
+                info = info.push_next(&mut dot2);
             }
             instance.raw.create_device(adapter.gpu, &info, None)?
         };
@@ -424,6 +455,10 @@ impl Vulkan {
             ) || (i == ATTN_XE && !xe_attention)
                 || (matches!(i, GEMM_F16 | GEMV_F16)
                     && (!self.adapter.native_fp16 || bytes.is_empty()))
+                || (i == GEMM_F16_DOT2
+                    && (!self.adapter.native_fp16
+                        || !self.adapter.fp16_dot2
+                        || bytes.is_empty()))
                 || (i == RF_K8 && !(xe_long && self.tiled_rf))
                 || (i == SHUFFLE && !self.adapter.shuffle)
                 || (i == NORM64 && !self.norm64)
@@ -589,6 +624,7 @@ impl Vulkan {
                             | ATTN_XE
                             | GEMM_F16
                             | GEMV_F16
+                            | GEMM_F16_DOT2
                             | RF_K8
                             | CONV_PACK
                             | CONV_XE
@@ -633,6 +669,7 @@ impl Vulkan {
                         CONV_PACK | CONV_XE => self.xe_conv = false,
                         RF_PACK | RF_TILED => self.tiled_rf = false,
                         FMA_MLP => self.fma_mlp = false,
+                        GEMM_F16_DOT2 => self.adapter.fp16_dot2 = false,
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
                         ATTN_XE | RF_K8 | MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1
@@ -1752,20 +1789,31 @@ impl Backend for Vulkan {
         ) {
             grid.constants[8] = self.round_linear as u32;
         }
-        if let Op::Linear {
-            m,
-            n,
-            dtype: Dtype::F16,
-            ..
-        } = op
+            if let Op::Linear {
+                m,
+                n,
+                k,
+                dtype: Dtype::F16,
+                ..
+            } = op
         {
             if self.fp16 && self.adapter.native_fp16 {
                 grid.constants[5] = self.round_linear as u32;
-                if grid.shader == super::dispatch::GEMV
-                    && self.pipelines[GEMV_F16] != vk::Pipeline::null()
-                {
-                    grid.shader = GEMV_F16;
-                } else if grid.shader == 2 && self.pipelines[GEMM_F16] != vk::Pipeline::null() {
+        if grid.shader == super::dispatch::GEMV
+            && self.pipelines[GEMV_F16] != vk::Pipeline::null()
+        {
+            grid.shader = GEMV_F16;
+        } else if grid.shader == 2
+            && self.adapter.fp16_dot2
+            && k % 4 == 0
+            && self.pipelines[GEMM_F16_DOT2] != vk::Pipeline::null()
+        {
+            let blocks = m.div_ceil(64);
+            let z = blocks.div_ceil(65535).max(1);
+            let y = blocks.div_ceil(z);
+            grid.shader = GEMM_F16_DOT2;
+            grid.groups = [n.div_ceil(64) as u32, y as u32, z as u32];
+        } else if grid.shader == 2 && self.pipelines[GEMM_F16] != vk::Pipeline::null() {
                     let blocks = m.div_ceil(64);
                     let z = blocks.div_ceil(65535).max(1);
                     let y = blocks.div_ceil(z);
