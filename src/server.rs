@@ -7,9 +7,11 @@ use irodori::{
     audio,
     engine::{devices, Engine, Reference, Request},
 };
+use iro_weights::lora::load_lora_deltas;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, VecDeque},
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -35,11 +37,40 @@ struct Clip {
     stats: Value,
 }
 
+enum JobKind {
+    Synth(Request),
+    SwitchLora { id: String, dir: PathBuf },
+    UnloadLora,
+}
+
+enum JobReply {
+    Clip(Clip),
+    Control(Value),
+}
+
 struct Job {
-    request: Request,
+    kind: JobKind,
     entered: Instant,
     admitted: mpsc::Sender<()>,
-    reply: mpsc::Sender<Result<Clip>>,
+    reply: mpsc::Sender<Result<JobReply>>,
+}
+
+/// Read scale = lora_alpha / r from `<dir>/adapter_config.json`.
+fn read_lora_scale(dir: &Path) -> Result<f32> {
+    let cfg_path = dir.join("adapter_config.json");
+    let bytes = fs::read(&cfg_path).map_err(|e| anyhow::anyhow!("read {}: {e}", cfg_path.display()))?;
+    let cfg: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow::anyhow!("parse {}: {e}", cfg_path.display()))?;
+    let r = cfg
+        .get("r")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| anyhow::anyhow!("adapter_config.json missing numeric r"))?;
+    let alpha = cfg
+        .get("lora_alpha")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| anyhow::anyhow!("adapter_config.json missing numeric lora_alpha"))?;
+    ensure!(r > 0.0, "adapter_config.json r must be > 0");
+    Ok((alpha / r) as f32)
 }
 
 struct Download {
@@ -107,17 +138,29 @@ struct State {
     restart: AtomicBool,
     default_ref: Mutex<Option<Reference>>,
     files: Mutex<VecDeque<Download>>,
+    active_lora: Mutex<Option<String>>,
+    lora_root: Option<PathBuf>,
 }
 
 impl State {
     fn render(&self, request: &Request, text: &str) -> Result<Clip> {
+        match self.submit(JobKind::Synth({
+            let mut request = request.clone();
+            request.text = text.to_owned();
+            request
+        }))? {
+            JobReply::Clip(clip) => Ok(clip),
+            JobReply::Control(_) => bail!("Unexpected control reply"),
+        }
+    }
+
+    /// Queue a job, wait for admission, then block for the worker's reply.
+    fn submit(&self, kind: JobKind) -> Result<JobReply> {
         ensure!(!self.stop.load(SeqCst), "Service shutting down");
         let (reply, rx) = mpsc::channel();
         let (admitted, admission) = mpsc::channel();
-        let mut request = request.clone();
-        request.text = text.to_owned();
         let job = Job {
-            request,
+            kind,
             entered: Instant::now(),
             admitted,
             reply,
@@ -128,10 +171,117 @@ impl State {
             bail!("Inference queue full");
         }
         match admission.recv_timeout(self.timeout) {
-            Ok(()) => rx.recv().context("Inference worker stopped")?,
+            Ok(()) => {
+                rx.recv().context("Inference worker stopped")?
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => bail!("Inference queue timeout"),
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Inference worker stopped"),
         }
+    }
+
+    fn switch_lora(&self, body: &Value) -> Result<Value> {
+        let id = body["lora_id"].as_str().filter(|s| !s.is_empty());
+        let adapter = body["lora_adapter"].as_str().filter(|s| !s.is_empty());
+        let (id, dir) = if let Some(id) = id {
+            ensure!(
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "invalid lora_id"
+            );
+            let root = self
+                .lora_root
+                .as_ref()
+                .context("lora_root not configured; pass --lora-root or use lora_adapter")?;
+            let dir = root.join(id).join("lora");
+            ensure!(dir.is_dir(), "lora_id not found: {id}");
+            (id.to_string(), dir)
+        } else if let Some(adapter) = adapter {
+            let path = PathBuf::from(adapter);
+            ensure!(
+                path.is_dir(),
+                "lora_adapter must be a directory: {}",
+                path.display()
+            );
+            let derived = self.lora_root.as_ref().and_then(|root| {
+                let rel = path.strip_prefix(root).ok()?;
+                let mut parts = rel.components();
+                let id = parts.next()?.as_os_str().to_str()?.to_string();
+                match parts.next()?.as_os_str().to_str()? {
+                    "lora" if parts.next().is_none() => Some(id),
+                    _ => None,
+                }
+            });
+            let id = derived.unwrap_or_else(|| path.display().to_string());
+            (id, path)
+        } else {
+            bail!("Expected lora_id or lora_adapter");
+        };
+        match self.submit(JobKind::SwitchLora { id, dir })? {
+            JobReply::Control(v) => Ok(v),
+            JobReply::Clip(_) => bail!("Unexpected clip reply"),
+        }
+    }
+
+    fn unload_lora(&self) -> Result<Value> {
+        match self.submit(JobKind::UnloadLora)? {
+            JobReply::Control(v) => Ok(v),
+            JobReply::Clip(_) => bail!("Unexpected clip reply"),
+        }
+    }
+
+    fn list_loras(&self) -> Value {
+        let active = self.active_lora.lock().unwrap().clone();
+        let Some(root) = &self.lora_root else {
+            return json!({"active_lora_id": active, "loras": []});
+        };
+        let mut loras: Vec<(String, Value)> = Vec::new();
+        let Ok(entries) = fs::read_dir(root) else {
+            return json!({"active_lora_id": active, "loras": []});
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir()
+                || !dir.join("voices.json").is_file()
+                || !dir.join("lora").join("adapter_model.safetensors").is_file()
+            {
+                continue;
+            }
+            let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let voices = fs::read(dir.join("voices.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| {
+                    v.as_object()
+                        .map(|o| o.keys().cloned().collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            let cfg = fs::read(dir.join("lora").join("adapter_config.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let r = cfg.as_ref().and_then(|c| c.get("r")).and_then(Value::as_f64);
+            let alpha = cfg
+                .as_ref()
+                .and_then(|c| c.get("lora_alpha"))
+                .and_then(Value::as_f64);
+            let scale = r.filter(|&r| r > 0.0).map(|r| alpha.map(|a| a / r));
+            let entry = json!({
+                "lora_id": id,
+                "adapter_dir": dir.join("lora").display().to_string(),
+                "voices": voices,
+                "r": r,
+                "lora_alpha": alpha,
+                "scale": scale.flatten(),
+                "active": active.as_deref() == Some(id.as_str()),
+            });
+            loras.push((id, entry));
+        }
+        loras.sort_by(|a, b| a.0.cmp(&b.0));
+        json!({
+            "active_lora_id": active,
+            "loras": loras.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        })
     }
 
     fn health(&self) -> Value {
@@ -174,7 +324,13 @@ impl State {
     }
 }
 
-pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> {
+pub fn serve(
+    mut e: Engine,
+    bind: &str,
+    cfg: &Value,
+    ipc: bool,
+    lora_root: Option<PathBuf>,
+) -> Result<bool> {
     let server = Server::http(bind).map_err(anyhow::Error::from_boxed)?;
     let limit = cfg["server"]["max_queue_size"]
         .as_u64()
@@ -215,6 +371,8 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> 
         restart: AtomicBool::new(false),
         default_ref: Mutex::new(None),
         files: Mutex::new(VecDeque::new()),
+        active_lora: Mutex::new(None),
+        lora_root,
     });
     if ipc {
         let shared = state.clone();
@@ -249,11 +407,37 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> 
             continue;
         }
         state.running.store(true, SeqCst);
-        let result = e.synth(&job.request, None).map(|samples| {
-            let mut stats = e.last.clone();
-            stats["queue_s"] = json!(waiting.as_secs_f64());
-            Clip { samples, stats }
-        });
+        let result: Result<JobReply> = match job.kind {
+            JobKind::Synth(request) => e.synth(&request, None).map(|samples| {
+                let mut stats = e.last.clone();
+                stats["queue_s"] = json!(waiting.as_secs_f64());
+                JobReply::Clip(Clip { samples, stats })
+            }),
+            JobKind::SwitchLora { id, dir } => {
+                let started = Instant::now();
+                (|| -> Result<JobReply> {
+                    let scale = read_lora_scale(&dir)?;
+                    let weights = dir.join("adapter_model.safetensors");
+                    let set = load_lora_deltas(&weights, scale)
+                        .map_err(|e| anyhow::anyhow!("load {}: {e}", weights.display()))?;
+                    let deltas = set.deltas.len();
+                    let overrides = set.overrides.len();
+                    e.set_lora(set)?;
+                    *state.active_lora.lock().unwrap() = Some(id.clone());
+                    Ok(JobReply::Control(json!({
+                        "active_lora_id": id,
+                        "deltas": deltas,
+                        "overrides": overrides,
+                        "switch_ms": started.elapsed().as_secs_f64() * 1000.0,
+                    })))
+                })()
+            }
+            JobKind::UnloadLora => {
+                e.clear_lora();
+                *state.active_lora.lock().unwrap() = None;
+                Ok(JobReply::Control(json!({"active_lora_id": null})))
+            }
+        };
         let info = e.info();
         state.info.lock().unwrap().finish(
             info,
@@ -499,40 +683,105 @@ fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<R
         let model = body["model"].as_str().unwrap_or(MODEL).to_ascii_lowercase();
         ensure!(matches!(model.as_str(), MODEL | LEGACY), "Invalid model");
     }
-    ensure!(
-        !flag(&body["lora_id"]) && !flag(&body["lora_adapter"]),
-        "LoRA unavailable"
-    );
-    crate::emotion::apply(&mut body)?;
-    let mut references = refs(&body, local)?;
-    let name = body["voice"]
+    if flag(&body["lora_adapter"]) {
+        bail!("lora_adapter is not accepted on synthesis requests; POST /lora/switch and pass lora_id");
+    }
+    let lora_id = body["lora_id"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            if references.is_none() {
-                body["speaker"].as_str()
-            } else {
-                None
-            }
-        });
-    let use_default = route != NATIVE && references.is_none() && !flag(&body["voice_caption"]);
-    if name.is_some() || use_default {
-        let name = name.unwrap_or(&state.default_voice);
-        let profiles = voices(&state.voice_dir);
-        let profile = profiles.get(name).context("Invalid voice")?;
-        if references.is_none() && !flag(&body["voice_caption"]) {
-            if name == state.default_voice {
-                references = state.default_ref.lock().unwrap().clone();
-            }
-            if references.is_none() {
-                references = refs(profile, true)?;
-            }
-            if references.is_none() && body["voice_caption"].is_null() {
-                body["voice_caption"] = profile["voice_caption"].clone();
+        .map(str::to_owned);
+    crate::emotion::apply(&mut body)?;
+    let mut references = refs(&body, local)?;
+    if let Some(id) = &lora_id {
+        ensure!(
+            id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "invalid lora_id"
+        );
+        let root = state
+            .lora_root
+            .as_ref()
+            .context("lora_root not configured; start server with --lora-root")?;
+        let active = state.active_lora.lock().unwrap().clone();
+        ensure!(
+            active.as_deref() == Some(id.as_str()),
+            "lora_id {id} is not active; POST /lora/switch first"
+        );
+        let char_dir = root.join(id);
+        let voices_path = char_dir.join("voices.json");
+        let lora_voices: serde_json::Map<String, Value> = fs::read(&voices_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.as_object().cloned())
+            .with_context(|| {
+                format!(
+                    "lora voices.json missing or invalid: {}",
+                    voices_path.display()
+                )
+            })?;
+        let voice_key = if let Some(v) = body["voice"].as_str().filter(|s| !s.is_empty()) {
+            ensure!(lora_voices.contains_key(v), "invalid lora voice: {v}");
+            v.to_owned()
+        } else if lora_voices.contains_key(&format!("{id}_neutral")) {
+            format!("{id}_neutral")
+        } else if lora_voices.contains_key(id) {
+            id.clone()
+        } else {
+            lora_voices
+                .keys()
+                .next()
+                .cloned()
+                .context("lora voices.json has no variants")?
+        };
+        let profile = &lora_voices[&voice_key];
+        let no_ref = profile["no_ref"].as_bool().unwrap_or(false);
+        if references.is_none() && !flag(&body["voice_caption"]) && !no_ref {
+            if let Some(arr) = profile["ref_wavs"].as_array() {
+                let mut list = Vec::new();
+                for v in arr {
+                    if let Some(rel) = v.as_str() {
+                        let p = char_dir.join(rel);
+                        if p.is_file() {
+                            list.push(path(&p)?);
+                        }
+                    }
+                }
+                if !list.is_empty() {
+                    references = Some(Reference::Files(list));
+                }
             }
         }
-        if body["style_caption"].is_null() && body["emotion_text"].is_null() {
-            body["style_caption"] = profile["style_caption"].clone();
+    }
+    if lora_id.is_none() {
+        let name = body["voice"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if references.is_none() {
+                    body["speaker"].as_str()
+                } else {
+                    None
+                }
+            });
+        let use_default =
+            route != NATIVE && references.is_none() && !flag(&body["voice_caption"]);
+        if name.is_some() || use_default {
+            let name = name.unwrap_or(&state.default_voice);
+            let profiles = voices(&state.voice_dir);
+            let profile = profiles.get(name).context("Invalid voice")?;
+            if references.is_none() && !flag(&body["voice_caption"]) {
+                if name == state.default_voice {
+                    references = state.default_ref.lock().unwrap().clone();
+                }
+                if references.is_none() {
+                    references = refs(profile, true)?;
+                }
+                if references.is_none() && body["voice_caption"].is_null() {
+                    body["voice_caption"] = profile["voice_caption"].clone();
+                }
+            }
+            if body["style_caption"].is_null() && body["emotion_text"].is_null() {
+                body["style_caption"] = profile["style_caption"].clone();
+            }
         }
     }
     let map = body.as_object_mut().context("Expected JSON object")?;
@@ -542,6 +791,8 @@ fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<R
         "ref_audio_path",
         "ref_wavs",
         "ref_wav",
+        "lora_id",
+        "lora_adapter",
     ] {
         map.remove(key);
     }
@@ -810,8 +1061,9 @@ fn route(state: &State, route: &str, body: Value, local: bool) -> Result<Output>
         "/devices" => message(state.devices.clone()),
         "/v1/voices" => message(json!({"data":voices(&state.voice_dir).keys().map(|name|
             json!({"voice":name,"speaker_name":name,"supported_models":[MODEL,LEGACY]})).collect::<Vec<_>>()})),
-        "/lora/list" => message(json!({"active_lora_id":null,"active_speaker":null,"loras":{}})),
-        "/lora/switch" | "/lora/unload" => bail!("LoRA unavailable"),
+        "/lora/list" => message(state.list_loras()),
+        "/lora/switch" => message(state.switch_lora(&body)?),
+        "/lora/unload" => message(state.unload_lora()?),
         "/control" => {
             ensure!(local, "Local control only");
             match body["command"].as_str() {

@@ -79,14 +79,14 @@ fn layout(ids: &[u32], codes: &[u8]) -> Layout {
 
 impl Device {
     pub fn duration(&self, ids: &[u32], c: &Conditions) -> Result<f32> {
-        let codes = self.main.get("duration_predictor.bracket_codes")?.data;
+        let codes = self.bracket_codes()?;
         ensure!(
             !ids.is_empty()
                 && ids.len() == c.text.rows
                 && ids.iter().all(|&id| (id as usize) < codes.len()),
             "invalid duration tokens"
         );
-        let spans = layout(ids, codes);
+        let spans = layout(ids, &codes);
         let speaker = match &c.speaker {
             Some(s) => self.range(s, 0, 1)?,
             None => self.w("duration_predictor.null_speaker")?,
