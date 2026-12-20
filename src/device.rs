@@ -214,6 +214,51 @@ fn apply_delta_f32(base: &mut [f32], delta: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// Choose the upload bytes for one main-model weight under an active adapter.
+/// An exact override wins over a per-module ΔW; otherwise the base bytes are
+/// borrowed unchanged.
+fn resolve_overlay<'a>(
+    name: &str,
+    base_bytes: &'a [u8],
+    base_shape: &[usize],
+    active: &'a ActiveLora,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    if let Some(over) = active.find_override(name) {
+        ensure!(
+            over.dtype == LoraDtype::F32,
+            "non-F32 LoRA override {name}"
+        );
+        ensure!(
+            over.shape.as_slice() == base_shape,
+            "LoRA override shape {name}"
+        );
+        return Ok(std::borrow::Cow::Borrowed(over.data.as_slice()));
+    }
+    if let Some(delta) = active.find_delta(name) {
+        ensure!(
+            delta.data.len() * 4 == base_bytes.len(),
+            "LoRA delta size {name}"
+        );
+        let mut values: Vec<f32> = base_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        apply_delta_f32(&mut values, &delta.data)
+            .with_context(|| format!("apply LoRA delta {name}"))?;
+        return Ok(std::borrow::Cow::Owned(
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ));
+    }
+    Ok(std::borrow::Cow::Borrowed(base_bytes))
+}
+
+/// Cache keys whose resident weight would be rebuilt under `active`.
+fn stale_keys<'a>(keys: impl Iterator<Item = &'a str>, active: &ActiveLora) -> Vec<String> {
+    keys.filter(|key| active.affects(key))
+        .map(str::to_owned)
+        .collect()
+}
+
 pub struct Device {
     decoder: DecoderMath,
     decoder_scope: &'static str,
@@ -705,31 +750,7 @@ impl Device {
         let data: std::borrow::Cow<'_, [u8]> = if codec {
             std::borrow::Cow::Borrowed(t.data)
         } else if let Some(lora) = active.as_ref() {
-            if let Some(over) = lora.find_override(name) {
-                ensure!(
-                    over.dtype == LoraDtype::F32,
-                    "non-F32 LoRA override {name}"
-                );
-                ensure!(over.shape == t.shape, "LoRA override shape {name}");
-                std::borrow::Cow::Borrowed(over.data.as_slice())
-            } else if let Some(delta) = lora.find_delta(name) {
-                ensure!(
-                    delta.data.len() * 4 == t.data.len(),
-                    "LoRA delta size {name}"
-                );
-                let mut values: Vec<f32> = t
-                    .data
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                apply_delta_f32(&mut values, &delta.data)
-                    .with_context(|| format!("apply LoRA delta {name}"))?;
-                std::borrow::Cow::Owned(
-                    values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                )
-            } else {
-                std::borrow::Cow::Borrowed(t.data)
-            }
+            resolve_overlay(name, t.data, t.shape, lora)?
         } else {
             std::borrow::Cow::Borrowed(t.data)
         };
@@ -752,13 +773,11 @@ impl Device {
     /// Install an adapter and drop every cached weight it would change.
     pub fn set_lora(&self, set: LoraDeltaSet) -> Result<()> {
         let active = ActiveLora::from_set(set);
-        let stale: Vec<String> = self
-            .cache
-            .borrow()
-            .keys()
-            .filter(|k| active.affects(k))
-            .cloned()
-            .collect();
+        // Collect while the shared borrow is live, then drop it before mutating.
+        let stale = {
+            let cache = self.cache.borrow();
+            stale_keys(cache.keys().map(String::as_str), &active)
+        };
         {
             let mut cache = self.cache.borrow_mut();
             for key in stale {
@@ -771,13 +790,10 @@ impl Device {
     /// Restore base weights, dropping every cached weight the adapter changed.
     pub fn clear_lora(&self) {
         if let Some(active) = self.active_lora.borrow().as_ref() {
-            let stale: Vec<String> = self
-                .cache
-                .borrow()
-                .keys()
-                .filter(|k| active.affects(k))
-                .cloned()
-                .collect();
+            let stale = {
+                let cache = self.cache.borrow();
+                stale_keys(cache.keys().map(String::as_str), active)
+            };
             let mut cache = self.cache.borrow_mut();
             for key in stale {
                 cache.remove(&key);
@@ -1423,5 +1439,113 @@ mod lora_tests {
 
         let mut base = vec![f32::MAX];
         assert!(apply_delta_f32(&mut base, &[f32::MAX]).is_err());
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn resolve_overlay_override_hit() {
+        let lora = sample();
+        let base = f32_bytes(&[9.0, 9.0, 9.0, 9.0]);
+        let out = resolve_overlay(
+            "duration_predictor.token_input_proj.weight",
+            &base,
+            &[2, 2],
+            &lora,
+        )
+        .expect("override");
+        let expected = &lora
+            .find_override("duration_predictor.token_input_proj.weight")
+            .expect("override")
+            .data;
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(out.as_ref(), expected.as_slice());
+        assert_ne!(out.as_ref(), base.as_slice());
+    }
+
+    #[test]
+    fn resolve_overlay_override_dtype_rejected() {
+        let lora = sample();
+        let base = f32_bytes(&[1.0, 2.0, 3.0]);
+        // bracket_codes is I8, so an F32 base must reject it.
+        let err = resolve_overlay(
+            "duration_predictor.bracket_codes",
+            &base,
+            &[3],
+            &lora,
+        )
+        .expect_err("dtype rejected");
+        assert!(err.to_string().contains("non-F32 LoRA override"));
+    }
+
+    #[test]
+    fn resolve_overlay_override_shape_rejected() {
+        let lora = sample();
+        let base = f32_bytes(&[1.0, 2.0]);
+        let err = resolve_overlay("duration_predictor.token_input_proj.weight", &base, &[2], &lora)
+            .expect_err("shape rejected");
+        assert!(err.to_string().contains("LoRA override shape"));
+    }
+
+    #[test]
+    fn resolve_overlay_delta_hit() {
+        let lora = ActiveLora::from_set(LoraDeltaSet {
+            deltas: vec![delta("blocks.0.attention.gate", vec![1.0; 4], vec![2, 2])],
+            overrides: vec![],
+            ignored_tensors: vec![],
+        });
+        let base = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
+        let out = resolve_overlay("blocks.0.attention.gate.weight", &base, &[2, 2], &lora)
+            .expect("delta");
+        assert!(matches!(out, std::borrow::Cow::Owned(_)));
+        let values: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(values, vec![2.0, 3.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn resolve_overlay_delta_size_rejected() {
+        let lora = sample();
+        let base = f32_bytes(&[1.0, 2.0]);
+        let err = resolve_overlay("blocks.0.attention.gate.weight", &base, &[2], &lora)
+            .expect_err("size rejected");
+        assert!(err.to_string().contains("LoRA delta size"));
+    }
+
+    #[test]
+    fn resolve_overlay_miss_returns_base() {
+        let lora = sample();
+        let base = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
+        let out = resolve_overlay("blocks.0.mlp.w3.weight", &base, &[2, 2], &lora)
+            .expect("miss");
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(out.as_ref(), base.as_slice());
+    }
+
+    #[test]
+    fn stale_keys_filters_affected() {
+        let lora = sample();
+        let keys = [
+            "blocks.0.attention.gate.weight",
+            "tile16:blocks.0.mlp.w1.weight",
+            "duration_predictor.null_speaker",
+            "blocks.0.mlp.w3.weight",
+            "duration_predictor.bracket_codes",
+        ];
+        let stale = stale_keys(keys.iter().copied(), &lora);
+        assert_eq!(
+            stale,
+            vec![
+                "blocks.0.attention.gate.weight",
+                "tile16:blocks.0.mlp.w1.weight",
+                "duration_predictor.null_speaker",
+                "duration_predictor.bracket_codes",
+            ]
+        );
+        assert!(!stale.iter().any(|k| k == "blocks.0.mlp.w3.weight"));
     }
 }
