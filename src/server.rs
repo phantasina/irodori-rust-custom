@@ -38,7 +38,7 @@ struct Clip {
 }
 
 enum JobKind {
-    Synth(Request),
+    Synth(Box<Request>),
     SwitchLora { id: String, dir: PathBuf },
     UnloadLora,
 }
@@ -145,11 +145,11 @@ struct State {
 
 impl State {
     fn render(&self, request: &Request, text: &str) -> Result<Clip> {
-        match self.submit(JobKind::Synth({
+        match self.submit(JobKind::Synth(Box::new({
             let mut request = request.clone();
             request.text = text.to_owned();
             request
-        }))? {
+        })))? {
             JobReply::Clip(clip) => Ok(clip),
             JobReply::Control(_) => bail!("Unexpected control reply"),
         }
