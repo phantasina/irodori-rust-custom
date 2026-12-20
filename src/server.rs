@@ -683,40 +683,105 @@ fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<R
         let model = body["model"].as_str().unwrap_or(MODEL).to_ascii_lowercase();
         ensure!(matches!(model.as_str(), MODEL | LEGACY), "Invalid model");
     }
-    ensure!(
-        !flag(&body["lora_id"]) && !flag(&body["lora_adapter"]),
-        "LoRA unavailable"
-    );
-    crate::emotion::apply(&mut body)?;
-    let mut references = refs(&body, local)?;
-    let name = body["voice"]
+    if flag(&body["lora_adapter"]) {
+        bail!("lora_adapter is not accepted on synthesis requests; POST /lora/switch and pass lora_id");
+    }
+    let lora_id = body["lora_id"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            if references.is_none() {
-                body["speaker"].as_str()
-            } else {
-                None
-            }
-        });
-    let use_default = route != NATIVE && references.is_none() && !flag(&body["voice_caption"]);
-    if name.is_some() || use_default {
-        let name = name.unwrap_or(&state.default_voice);
-        let profiles = voices(&state.voice_dir);
-        let profile = profiles.get(name).context("Invalid voice")?;
-        if references.is_none() && !flag(&body["voice_caption"]) {
-            if name == state.default_voice {
-                references = state.default_ref.lock().unwrap().clone();
-            }
-            if references.is_none() {
-                references = refs(profile, true)?;
-            }
-            if references.is_none() && body["voice_caption"].is_null() {
-                body["voice_caption"] = profile["voice_caption"].clone();
+        .map(str::to_owned);
+    crate::emotion::apply(&mut body)?;
+    let mut references = refs(&body, local)?;
+    if let Some(id) = &lora_id {
+        ensure!(
+            id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "invalid lora_id"
+        );
+        let root = state
+            .lora_root
+            .as_ref()
+            .context("lora_root not configured; start server with --lora-root")?;
+        let active = state.active_lora.lock().unwrap().clone();
+        ensure!(
+            active.as_deref() == Some(id.as_str()),
+            "lora_id {id} is not active; POST /lora/switch first"
+        );
+        let char_dir = root.join(id);
+        let voices_path = char_dir.join("voices.json");
+        let lora_voices: serde_json::Map<String, Value> = fs::read(&voices_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.as_object().cloned())
+            .with_context(|| {
+                format!(
+                    "lora voices.json missing or invalid: {}",
+                    voices_path.display()
+                )
+            })?;
+        let voice_key = if let Some(v) = body["voice"].as_str().filter(|s| !s.is_empty()) {
+            ensure!(lora_voices.contains_key(v), "invalid lora voice: {v}");
+            v.to_owned()
+        } else if lora_voices.contains_key(&format!("{id}_neutral")) {
+            format!("{id}_neutral")
+        } else if lora_voices.contains_key(id) {
+            id.clone()
+        } else {
+            lora_voices
+                .keys()
+                .next()
+                .cloned()
+                .context("lora voices.json has no variants")?
+        };
+        let profile = &lora_voices[&voice_key];
+        let no_ref = profile["no_ref"].as_bool().unwrap_or(false);
+        if references.is_none() && !flag(&body["voice_caption"]) && !no_ref {
+            if let Some(arr) = profile["ref_wavs"].as_array() {
+                let mut list = Vec::new();
+                for v in arr {
+                    if let Some(rel) = v.as_str() {
+                        let p = char_dir.join(rel);
+                        if p.is_file() {
+                            list.push(path(&p)?);
+                        }
+                    }
+                }
+                if !list.is_empty() {
+                    references = Some(Reference::Files(list));
+                }
             }
         }
-        if body["style_caption"].is_null() && body["emotion_text"].is_null() {
-            body["style_caption"] = profile["style_caption"].clone();
+    }
+    if lora_id.is_none() {
+        let name = body["voice"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if references.is_none() {
+                    body["speaker"].as_str()
+                } else {
+                    None
+                }
+            });
+        let use_default =
+            route != NATIVE && references.is_none() && !flag(&body["voice_caption"]);
+        if name.is_some() || use_default {
+            let name = name.unwrap_or(&state.default_voice);
+            let profiles = voices(&state.voice_dir);
+            let profile = profiles.get(name).context("Invalid voice")?;
+            if references.is_none() && !flag(&body["voice_caption"]) {
+                if name == state.default_voice {
+                    references = state.default_ref.lock().unwrap().clone();
+                }
+                if references.is_none() {
+                    references = refs(profile, true)?;
+                }
+                if references.is_none() && body["voice_caption"].is_null() {
+                    body["voice_caption"] = profile["voice_caption"].clone();
+                }
+            }
+            if body["style_caption"].is_null() && body["emotion_text"].is_null() {
+                body["style_caption"] = profile["style_caption"].clone();
+            }
         }
     }
     let map = body.as_object_mut().context("Expected JSON object")?;
@@ -726,6 +791,8 @@ fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<R
         "ref_audio_path",
         "ref_wavs",
         "ref_wav",
+        "lora_id",
+        "lora_adapter",
     ] {
         map.remove(key);
     }
