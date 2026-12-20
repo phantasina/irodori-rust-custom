@@ -237,8 +237,10 @@ fn resolve_overlay<'a>(
             "LoRA delta size {name}"
         );
         let mut values: Vec<f32> = base_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         apply_delta_f32(&mut values, &delta.data)
             .with_context(|| format!("apply LoRA delta {name}"))?;
@@ -1494,8 +1496,10 @@ mod lora_tests {
             .expect("delta");
         assert!(matches!(out, std::borrow::Cow::Owned(_)));
         let values: Vec<f32> = out
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert_eq!(values, vec![2.0, 3.0, 4.0, 5.0]);
     }
