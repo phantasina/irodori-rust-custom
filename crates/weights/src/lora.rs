@@ -308,6 +308,29 @@ pub fn compute_delta(
     Ok(out)
 }
 
+fn compute_pair(
+    pair: &Pair<'_>,
+    tensors: &std::collections::HashMap<String, &safetensors::tensor::TensorInfo>,
+    bytes: &[u8],
+    start: usize,
+    scale: f32,
+) -> Result<LoraDelta, LoraError> {
+    let a_info = tensors
+        .get(pair.a)
+        .ok_or_else(|| LoraError::MissingPair(format!("{}: A vanished", pair.base)))?;
+    let b_info = tensors
+        .get(pair.b)
+        .ok_or_else(|| LoraError::MissingPair(format!("{}: B vanished", pair.base)))?;
+    let (a_data, a_shape) = read_f32(pair.a, a_info, bytes, start)?;
+    let (b_data, b_shape) = read_f32(pair.b, b_info, bytes, start)?;
+    let data = compute_delta(&a_data, &a_shape, &b_data, &b_shape, scale)?;
+    Ok(LoraDelta {
+        base_name: pair.base.clone(),
+        data,
+        shape: vec![b_shape[0], a_shape[1]],
+    })
+}
+
 /// Parse an `adapter_model.safetensors` file into per-module ΔW values.
 pub fn load_lora_deltas(path: &Path, scale: f32) -> Result<LoraDeltaSet, LoraError> {
     let bytes = std::fs::read(path)?;
@@ -319,22 +342,51 @@ pub fn load_lora_deltas(path: &Path, scale: f32) -> Result<LoraDeltaSet, LoraErr
     names.sort_unstable();
     let (pairs, override_names, ignored_tensors) = classify(&names)?;
 
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(pairs.len().max(1));
+    let results: Vec<Result<LoraDelta, LoraError>> = if pairs.len() <= 1 || workers <= 1 {
+        let mut out = Vec::with_capacity(pairs.len());
+        for pair in &pairs {
+            out.push(compute_pair(pair, &tensors, &bytes, start, scale));
+        }
+        out
+    } else {
+        let idx = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= pairs.len() {
+                            break;
+                        }
+                        let r = compute_pair(&pairs[i], &tensors, &bytes, start, scale);
+                        local.push((i, r));
+                    }
+                    local
+                }));
+            }
+            let mut slots: Vec<Option<Result<LoraDelta, LoraError>>> =
+                (0..pairs.len()).map(|_| None).collect();
+            for h in handles {
+                for (i, r) in h.join().expect("lora worker panicked") {
+                    slots[i] = Some(r);
+                }
+            }
+            slots
+                .into_iter()
+                .map(|s| s.expect("slot filled"))
+                .collect()
+        })
+    };
+    // Preserve the original serial error priority: lowest pair index first.
     let mut deltas = Vec::with_capacity(pairs.len());
-    for pair in pairs {
-        let a_info = tensors
-            .get(pair.a)
-            .ok_or_else(|| LoraError::MissingPair(format!("{}: A vanished", pair.base)))?;
-        let b_info = tensors
-            .get(pair.b)
-            .ok_or_else(|| LoraError::MissingPair(format!("{}: B vanished", pair.base)))?;
-        let (a_data, a_shape) = read_f32(pair.a, a_info, &bytes, start)?;
-        let (b_data, b_shape) = read_f32(pair.b, b_info, &bytes, start)?;
-        let data = compute_delta(&a_data, &a_shape, &b_data, &b_shape, scale)?;
-        deltas.push(LoraDelta {
-            base_name: pair.base,
-            data,
-            shape: vec![b_shape[0], a_shape[1]],
-        });
+    for r in results {
+        deltas.push(r?);
     }
 
     let mut overrides = Vec::with_capacity(override_names.len());
@@ -545,5 +597,63 @@ mod tests {
 
         // Non-LoRA, non-override keys keep their original spelling.
         assert_eq!(set.ignored_tensors, vec!["something.weight"]);
+    }
+
+    #[test]
+    fn loads_many_pairs_in_sorted_order() {
+        // Eight [2,2] A/B pairs named in reverse so sorting is observable.
+        let mut entries = Vec::new();
+        let mut offset = 0usize;
+        let mut data = Vec::new();
+        for i in (0..8).rev() {
+            let a_name = format!("base_model.model.blocks.{i}.lora_A.weight");
+            let b_name = format!("base_model.model.blocks.{i}.lora_B.weight");
+            entries.push(format!(
+                r#""{a_name}":{{"dtype":"F32","shape":[2,2],"data_offsets":[{offset},{}]}}"#,
+                offset + 16
+            ));
+            offset += 16;
+            entries.push(format!(
+                r#""{b_name}":{{"dtype":"F32","shape":[2,2],"data_offsets":[{offset},{}]}}"#,
+                offset + 16
+            ));
+            offset += 16;
+            for v in [1.0f32, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0] {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let json = format!("{{{}}}", entries.join(","));
+        let path = write_fixture(&json, &data);
+        let set = load_lora_deltas(&path, 2.0);
+        std::fs::remove_file(&path).expect("remove fixture");
+        let set = set.expect("load deltas");
+
+        assert_eq!(set.deltas.len(), 8);
+        let names: Vec<&str> = set.deltas.iter().map(|d| d.base_name.as_str()).collect();
+        let expected: Vec<String> = (0..8).map(|i| format!("blocks.{i}")).collect();
+        assert_eq!(names, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        for delta in &set.deltas {
+            assert_eq!(delta.shape, vec![2, 2]);
+            assert_eq!(delta.data, vec![14.0, 20.0, 30.0, 44.0]);
+        }
+    }
+
+    #[test]
+    fn rejects_orphan_a_in_loader() {
+        let json = concat!(
+            r#"{"lonely.lora_A.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#,
+        );
+        let data: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let path = write_fixture(json, &data);
+        let result = load_lora_deltas(&path, 1.0);
+        std::fs::remove_file(&path).expect("remove fixture");
+        let err = result.expect_err("missing B");
+        assert!(
+            matches!(err, LoraError::MissingPair(ref m) if m == "lonely: A without B"),
+            "unexpected error: {err}"
+        );
     }
 }
