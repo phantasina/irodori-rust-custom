@@ -180,6 +180,32 @@ Full benchmarks, memory accounting, optimization notes, and numerical validation
 
 ---
 
+## Fork Enhancements: Native FP16 + Multi-Character LoRA
+
+This fork adds two things on top of upstream and **does not touch the Vulkan/CUDA kernels or the `.comp` shaders**: a native FP16 performance path (including a RADV `dot2` GEMM) and PEFT LoRA mounting with hot-switching.
+
+Native FP16 is opt-in via `--dtype fp16`. Measured on 60 s / 40 steps / 48 kHz, RX 6800 XT (RADV):
+
+| `--dtype` | sample_ms | total_ms | RTF |
+| --- | ---: | ---: | ---: |
+| `fp16` (sealed numbers) | ~3.9–4.1 s | ~5.3–5.7 s | ~0.088–0.091 |
+| `bf16` (default, portable path) | ~7.4 s | ~8.8 s | ~0.147 |
+
+Pool usage stays around 1.4–1.7 GiB in both cases. The speedup above applies to `--dtype fp16`; do not compare the BF16 default against those numbers.
+
+Single adapter from the CLI (a reference clip is required for a usable voice):
+
+```powershell
+irodori --backend vulkan --dtype fp16 --models <models> --lora-adapter <lora-dir> `
+  synthesize --text "..." --reference-audio <ref.wav> --output out.wav
+```
+
+Multi-character serving: `--lora-root <characters>` exposes `/lora/list`, `/lora/switch`, and `/lora/unload`, and synthesis requests then carry `lora_id`. A character is **LoRA + reference audio**: when a request passes `lora_id` without explicit `reference_audio`/`ref_wavs`, without `voice_caption`, and the selected voice has `no_ref: false`, the server injects that voice's `ref_wavs` automatically. Passing `lora_adapter` on a synthesis request is rejected — switch first.
+
+Full usage, character directory layout, and limits: [docs/FORK_ENHANCEMENTS.md](docs/FORK_ENHANCEMENTS.md).
+
+---
+
 ## Building from Source
 
 Requires 64-bit **Rust Stable** and **Cargo**.
