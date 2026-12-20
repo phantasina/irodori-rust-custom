@@ -7,6 +7,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs::File, ops::Range, path::Path};
 
+pub mod lora;
 mod pth;
 mod text;
 pub use text::{normalize, tag_dropout, Tokenizer};
