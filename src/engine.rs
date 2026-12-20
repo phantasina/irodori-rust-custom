@@ -5,6 +5,7 @@ use crate::{
     model::Conditions,
 };
 use anyhow::{ensure, Result};
+use iro_weights::lora::LoraDeltaSet;
 use iro_weights::Tokenizer;
 
 use serde::{Deserialize, Serialize};
@@ -207,6 +208,14 @@ impl Engine {
     }
     pub fn enable_fp16_decoder(&mut self) -> Result<()> {
         self.d.configure_fp16_decoder()
+    }
+    /// Install a LoRA adapter; cached weights it changes are dropped.
+    pub fn set_lora(&self, set: LoraDeltaSet) -> Result<()> {
+        self.d.set_lora(set)
+    }
+    /// Drop the active adapter and its cached weights.
+    pub fn clear_lora(&self) {
+        self.d.clear_lora()
     }
     pub fn backend_name(&self) -> &str {
         &self.backend
