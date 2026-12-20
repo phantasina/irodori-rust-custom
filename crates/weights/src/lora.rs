@@ -99,10 +99,11 @@ struct Pair<'a> {
     b: &'a str,
 }
 
+/// A/B pairs, override names and ignored names produced by [`classify`].
+type Classified<'a> = (Vec<Pair<'a>>, Vec<&'a str>, Vec<String>);
+
 /// Classify names into A/B pairs, override names and ignored names.
-fn classify<'a>(
-    names: &[&'a str],
-) -> Result<(Vec<Pair<'a>>, Vec<&'a str>, Vec<String>), LoraError> {
+fn classify<'a>(names: &[&'a str]) -> Result<Classified<'a>, LoraError> {
     let mut a_map: BTreeMap<&str, &str> = BTreeMap::new();
     let mut b_map: BTreeMap<&str, &str> = BTreeMap::new();
     for &name in names {
@@ -186,8 +187,10 @@ fn read_f32(
         )));
     }
     let data = raw
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     Ok((data, info.shape.clone()))
 }
@@ -234,8 +237,8 @@ fn read_override(
         )));
     }
     if dtype == LoraDtype::F32 {
-        for (i, chunk) in raw.chunks_exact(4).enumerate() {
-            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+            let value = f32::from_le_bytes(*chunk);
             if !value.is_finite() {
                 return Err(LoraError::NonFinite(format!("{name}[{i}] is {value}")));
             }
@@ -470,7 +473,7 @@ mod tests {
         );
         let mut header = json.as_bytes().to_vec();
         // SafeTensors requires the header to be padded to 8-byte alignment.
-        while (header.len() + 8) % 8 != 0 {
+        while !(header.len() + 8).is_multiple_of(8) {
             header.push(b' ');
         }
 
@@ -510,7 +513,7 @@ mod tests {
     /// data) to a unique temp path and return it.
     fn write_fixture(json: &str, data: &[u8]) -> std::path::PathBuf {
         let mut header = json.as_bytes().to_vec();
-        while (header.len() + 8) % 8 != 0 {
+        while !(header.len() + 8).is_multiple_of(8) {
             header.push(b' ');
         }
         let mut bytes = Vec::new();
@@ -578,8 +581,10 @@ mod tests {
         assert_eq!(speaker.data.len(), 8);
         let speaker_f32: Vec<f32> = speaker
             .data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert_eq!(speaker_f32, vec![5.0, 6.0]);
 
@@ -631,9 +636,8 @@ mod tests {
 
     #[test]
     fn rejects_orphan_a_in_loader() {
-        let json = concat!(
-            r#"{"lonely.lora_A.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#,
-        );
+        let json =
+            r#"{"lonely.lora_A.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#;
         let data: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
             .iter()
             .flat_map(|v| v.to_le_bytes())
