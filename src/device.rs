@@ -1,5 +1,6 @@
 use anyhow::{ensure, Context, Result};
 use iro_gpu::{Backend, Dtype, Id, Op};
+use iro_weights::lora::{LoraDelta, LoraDeltaSet, LoraDtype, LoraOverride};
 use iro_weights::{DType, Weights};
 use serde::Serialize;
 use std::{
@@ -163,6 +164,56 @@ enum DecoderMath {
     Tf32,
     Fp16Acc32,
 }
+/// LoRA state kept next to the weight cache. Deltas are per-module ΔW and
+/// overrides are whole-tensor replacements; both are indexed by base name with
+/// the PEFT `base_model.model.` prefix already stripped.
+struct ActiveLora {
+    deltas: HashMap<String, LoraDelta>,
+    overrides: HashMap<String, LoraOverride>,
+}
+
+impl ActiveLora {
+    fn from_set(set: LoraDeltaSet) -> Self {
+        Self {
+            deltas: set
+                .deltas
+                .into_iter()
+                .map(|d| (d.base_name.clone(), d))
+                .collect(),
+            overrides: set
+                .overrides
+                .into_iter()
+                .map(|o| (o.base_name.clone(), o))
+                .collect(),
+        }
+    }
+
+    fn find_delta(&self, name: &str) -> Option<&LoraDelta> {
+        let base = name.strip_suffix(".weight").unwrap_or(name);
+        self.deltas.get(base)
+    }
+
+    fn find_override(&self, name: &str) -> Option<&LoraOverride> {
+        self.overrides.get(name)
+    }
+
+    /// Whether a cache key would be rebuilt differently under this adapter.
+    fn affects(&self, key: &str) -> bool {
+        let name = key.strip_prefix("tile16:").unwrap_or(key);
+        self.find_delta(name).is_some() || self.find_override(name).is_some()
+    }
+}
+
+/// Add a row-major ΔW onto `base` in place, rejecting non-finite results.
+fn apply_delta_f32(base: &mut [f32], delta: &[f32]) -> Result<()> {
+    ensure!(base.len() == delta.len(), "LoRA delta length mismatch");
+    for (value, d) in base.iter_mut().zip(delta) {
+        *value += d;
+        ensure!(value.is_finite(), "non-finite LoRA delta");
+    }
+    Ok(())
+}
+
 pub struct Device {
     decoder: DecoderMath,
     decoder_scope: &'static str,
@@ -172,6 +223,7 @@ pub struct Device {
     pub main: Weights,
     pub codec: Weights,
     cache: RefCell<HashMap<String, T>>,
+    active_lora: RefCell<Option<ActiveLora>>,
     pub(crate) schedule_cache: RefCell<Option<ScheduleCache>>,
     pub bf: bool,
     pub trace: Option<PathBuf>,
@@ -239,6 +291,7 @@ impl Device {
             main,
             codec,
             cache: Default::default(),
+            active_lora: RefCell::new(None),
             schedule_cache: Default::default(),
             pool: Rc::new(RefCell::new(Pool {
                 backend,
@@ -647,10 +700,43 @@ impl Device {
     pub fn raw(&self, codec: bool, name: &str, pack: bool, persist: bool) -> Result<T> {
         let t = if codec { &self.codec } else { &self.main }.get(name)?;
         ensure!(t.dtype == DType::F32, "not F32 {name}");
+        // Codec weights are never adapted; only the main model gets the overlay.
+        let active = self.active_lora.borrow();
+        let data: std::borrow::Cow<'_, [u8]> = if codec {
+            std::borrow::Cow::Borrowed(t.data)
+        } else if let Some(lora) = active.as_ref() {
+            if let Some(over) = lora.find_override(name) {
+                ensure!(
+                    over.dtype == LoraDtype::F32,
+                    "non-F32 LoRA override {name}"
+                );
+                ensure!(over.shape == t.shape, "LoRA override shape {name}");
+                std::borrow::Cow::Borrowed(over.data.as_slice())
+            } else if let Some(delta) = lora.find_delta(name) {
+                ensure!(
+                    delta.data.len() * 4 == t.data.len(),
+                    "LoRA delta size {name}"
+                );
+                let mut values: Vec<f32> = t
+                    .data
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                apply_delta_f32(&mut values, &delta.data)
+                    .with_context(|| format!("apply LoRA delta {name}"))?;
+                std::borrow::Cow::Owned(
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(t.data)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(t.data)
+        };
         let rows = if t.shape.len() > 1 { t.shape[0] } else { 1 };
         let d = t.data.len() / 4 / rows;
         let src = self.alloc(rows, d, 4, persist && !pack)?;
-        self.measured("weight_upload", || self.upload(&src, t.data))?;
+        self.measured("weight_upload", || self.upload(&src, data.as_ref()))?;
         if !pack {
             return Ok(src);
         }
@@ -662,6 +748,61 @@ impl Device {
     }
     pub fn w(&self, name: &str) -> Result<T> {
         self.cached(name, || self.round(self.raw(false, name, false, true)?))
+    }
+    /// Install an adapter and drop every cached weight it would change.
+    pub fn set_lora(&self, set: LoraDeltaSet) -> Result<()> {
+        let active = ActiveLora::from_set(set);
+        let stale: Vec<String> = self
+            .cache
+            .borrow()
+            .keys()
+            .filter(|k| active.affects(k))
+            .cloned()
+            .collect();
+        {
+            let mut cache = self.cache.borrow_mut();
+            for key in stale {
+                cache.remove(&key);
+            }
+        }
+        *self.active_lora.borrow_mut() = Some(active);
+        Ok(())
+    }
+    /// Restore base weights, dropping every cached weight the adapter changed.
+    pub fn clear_lora(&self) {
+        if let Some(active) = self.active_lora.borrow().as_ref() {
+            let stale: Vec<String> = self
+                .cache
+                .borrow()
+                .keys()
+                .filter(|k| active.affects(k))
+                .cloned()
+                .collect();
+            let mut cache = self.cache.borrow_mut();
+            for key in stale {
+                cache.remove(&key);
+            }
+        }
+        *self.active_lora.borrow_mut() = None;
+    }
+    /// Raw I8 bracket codes, honouring a LoRA override when one is active.
+    pub fn bracket_codes(&self) -> Result<Vec<u8>> {
+        let active = self.active_lora.borrow();
+        if let Some(over) = active
+            .as_ref()
+            .and_then(|lora| lora.find_override("duration_predictor.bracket_codes"))
+        {
+            ensure!(
+                over.dtype == LoraDtype::I8,
+                "bracket_codes override must be I8"
+            );
+            return Ok(over.data.clone());
+        }
+        Ok(self
+            .main
+            .get("duration_predictor.bracket_codes")?
+            .data
+            .to_vec())
     }
     pub(crate) fn direct_branch(&self, rows: usize) -> bool {
         let pool = self.pool.borrow();
@@ -1167,5 +1308,120 @@ impl Device {
         } else {
             "fp32"
         }
+    }
+}
+
+#[cfg(test)]
+mod lora_tests {
+    use super::*;
+
+    fn delta(base: &str, data: Vec<f32>, shape: Vec<usize>) -> LoraDelta {
+        LoraDelta {
+            base_name: base.into(),
+            data,
+            shape,
+        }
+    }
+
+    fn over(base: &str, dtype: LoraDtype, data: Vec<u8>, shape: Vec<usize>) -> LoraOverride {
+        LoraOverride {
+            base_name: base.into(),
+            dtype,
+            shape,
+            data,
+        }
+    }
+
+    fn sample() -> ActiveLora {
+        ActiveLora::from_set(LoraDeltaSet {
+            deltas: vec![
+                delta(
+                    "blocks.0.attention.gate",
+                    vec![1.0, 0.0, 0.0, 1.0],
+                    vec![2, 2],
+                ),
+                delta(
+                    "blocks.0.mlp.w1",
+                    vec![0.5, 0.5, 0.5, 0.5],
+                    vec![2, 2],
+                ),
+            ],
+            overrides: vec![
+                over(
+                    "duration_predictor.null_speaker",
+                    LoraDtype::F32,
+                    vec![0u8; 8],
+                    vec![2],
+                ),
+                over(
+                    "duration_predictor.token_input_proj.weight",
+                    LoraDtype::F32,
+                    vec![0u8; 16],
+                    vec![2, 2],
+                ),
+                over(
+                    "duration_predictor.bracket_codes",
+                    LoraDtype::I8,
+                    vec![1u8, 2, 3],
+                    vec![3],
+                ),
+            ],
+            ignored_tensors: vec!["something.weight".into()],
+        })
+    }
+
+    #[test]
+    fn finds_delta_by_module_name() {
+        let lora = sample();
+        let found = lora
+            .find_delta("blocks.0.attention.gate.weight")
+            .expect("delta");
+        assert_eq!(found.base_name, "blocks.0.attention.gate");
+        assert_eq!(found.shape, vec![2, 2]);
+        assert!(lora.find_delta("blocks.0.attention.gate.bias").is_none());
+        assert!(lora.find_delta("blocks.0.attention.qkv.weight").is_none());
+    }
+
+    #[test]
+    fn finds_override_by_exact_name() {
+        let lora = sample();
+        assert_eq!(
+            lora.find_override("duration_predictor.null_speaker")
+                .map(|o| o.dtype),
+            Some(LoraDtype::F32)
+        );
+        assert_eq!(
+            lora.find_override("duration_predictor.token_input_proj.weight")
+                .map(|o| o.shape.clone()),
+            Some(vec![2, 2])
+        );
+        // Overrides are exact: no `.weight` stripping.
+        assert!(lora
+            .find_override("duration_predictor.token_input_proj")
+            .is_none());
+    }
+
+    #[test]
+    fn affects_cache_keys() {
+        let lora = sample();
+        assert!(lora.affects("blocks.0.attention.gate.weight"));
+        assert!(lora.affects("tile16:blocks.0.mlp.w1.weight"));
+        assert!(lora.affects("duration_predictor.null_speaker"));
+        assert!(!lora.affects("blocks.0.mlp.w3.weight"));
+        // bracket_codes is an override too, so it counts as affected.
+        assert!(lora.affects("duration_predictor.bracket_codes"));
+    }
+
+    #[test]
+    fn applies_f32_delta_in_place() {
+        let mut base = vec![1.0f32, 2.0, 3.0, 4.0];
+        apply_delta_f32(&mut base, &[0.5, -0.5, 1.0, -1.0]).expect("apply");
+        assert_eq!(base, vec![1.5, 1.5, 4.0, 3.0]);
+
+        let mut short = vec![1.0f32];
+        assert!(apply_delta_f32(&mut short, &[1.0, 1.0]).is_err());
+
+        let mut base = vec![f32::MAX];
+        assert!(apply_delta_f32(&mut base, &[f32::MAX]).is_err());
     }
 }
