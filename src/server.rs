@@ -7,9 +7,11 @@ use irodori::{
     audio,
     engine::{devices, Engine, Reference, Request},
 };
+use iro_weights::lora::load_lora_deltas;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, VecDeque},
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -35,11 +37,40 @@ struct Clip {
     stats: Value,
 }
 
+enum JobKind {
+    Synth(Request),
+    SwitchLora(PathBuf),
+    UnloadLora,
+}
+
+enum JobReply {
+    Clip(Clip),
+    Control(Value),
+}
+
 struct Job {
-    request: Request,
+    kind: JobKind,
     entered: Instant,
     admitted: mpsc::Sender<()>,
-    reply: mpsc::Sender<Result<Clip>>,
+    reply: mpsc::Sender<Result<JobReply>>,
+}
+
+/// Read scale = lora_alpha / r from `<dir>/adapter_config.json`.
+fn read_lora_scale(dir: &Path) -> Result<f32> {
+    let cfg_path = dir.join("adapter_config.json");
+    let bytes = fs::read(&cfg_path).map_err(|e| anyhow::anyhow!("read {}: {e}", cfg_path.display()))?;
+    let cfg: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow::anyhow!("parse {}: {e}", cfg_path.display()))?;
+    let r = cfg
+        .get("r")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| anyhow::anyhow!("adapter_config.json missing numeric r"))?;
+    let alpha = cfg
+        .get("lora_alpha")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| anyhow::anyhow!("adapter_config.json missing numeric lora_alpha"))?;
+    ensure!(r > 0.0, "adapter_config.json r must be > 0");
+    Ok((alpha / r) as f32)
 }
 
 struct Download {
@@ -107,17 +138,28 @@ struct State {
     restart: AtomicBool,
     default_ref: Mutex<Option<Reference>>,
     files: Mutex<VecDeque<Download>>,
+    active_lora: Mutex<Option<String>>,
 }
 
 impl State {
     fn render(&self, request: &Request, text: &str) -> Result<Clip> {
+        match self.submit(JobKind::Synth({
+            let mut request = request.clone();
+            request.text = text.to_owned();
+            request
+        }))? {
+            JobReply::Clip(clip) => Ok(clip),
+            JobReply::Control(_) => bail!("Unexpected control reply"),
+        }
+    }
+
+    /// Queue a job, wait for admission, then block for the worker's reply.
+    fn submit(&self, kind: JobKind) -> Result<JobReply> {
         ensure!(!self.stop.load(SeqCst), "Service shutting down");
         let (reply, rx) = mpsc::channel();
         let (admitted, admission) = mpsc::channel();
-        let mut request = request.clone();
-        request.text = text.to_owned();
         let job = Job {
-            request,
+            kind,
             entered: Instant::now(),
             admitted,
             reply,
@@ -128,9 +170,35 @@ impl State {
             bail!("Inference queue full");
         }
         match admission.recv_timeout(self.timeout) {
-            Ok(()) => rx.recv().context("Inference worker stopped")?,
+            Ok(()) => {
+                rx.recv().context("Inference worker stopped")?
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => bail!("Inference queue timeout"),
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Inference worker stopped"),
+        }
+    }
+
+    fn switch_lora(&self, body: &Value) -> Result<Value> {
+        let dir = body["lora_adapter"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("lora_id not supported yet; pass lora_adapter")?;
+        let path = PathBuf::from(dir);
+        ensure!(
+            path.is_dir(),
+            "lora_adapter must be a directory: {}",
+            path.display()
+        );
+        match self.submit(JobKind::SwitchLora(path))? {
+            JobReply::Control(v) => Ok(v),
+            JobReply::Clip(_) => bail!("Unexpected clip reply"),
+        }
+    }
+
+    fn unload_lora(&self) -> Result<Value> {
+        match self.submit(JobKind::UnloadLora)? {
+            JobReply::Control(v) => Ok(v),
+            JobReply::Clip(_) => bail!("Unexpected clip reply"),
         }
     }
 
@@ -215,6 +283,7 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> 
         restart: AtomicBool::new(false),
         default_ref: Mutex::new(None),
         files: Mutex::new(VecDeque::new()),
+        active_lora: Mutex::new(None),
     });
     if ipc {
         let shared = state.clone();
@@ -249,11 +318,38 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> 
             continue;
         }
         state.running.store(true, SeqCst);
-        let result = e.synth(&job.request, None).map(|samples| {
-            let mut stats = e.last.clone();
-            stats["queue_s"] = json!(waiting.as_secs_f64());
-            Clip { samples, stats }
-        });
+        let result: Result<JobReply> = match job.kind {
+            JobKind::Synth(request) => e.synth(&request, None).map(|samples| {
+                let mut stats = e.last.clone();
+                stats["queue_s"] = json!(waiting.as_secs_f64());
+                JobReply::Clip(Clip { samples, stats })
+            }),
+            JobKind::SwitchLora(dir) => {
+                let started = Instant::now();
+                (|| -> Result<JobReply> {
+                    let scale = read_lora_scale(&dir)?;
+                    let weights = dir.join("adapter_model.safetensors");
+                    let set = load_lora_deltas(&weights, scale)
+                        .map_err(|e| anyhow::anyhow!("load {}: {e}", weights.display()))?;
+                    let deltas = set.deltas.len();
+                    let overrides = set.overrides.len();
+                    e.set_lora(set)?;
+                    let id = dir.display().to_string();
+                    *state.active_lora.lock().unwrap() = Some(id.clone());
+                    Ok(JobReply::Control(json!({
+                        "active_lora_id": id,
+                        "deltas": deltas,
+                        "overrides": overrides,
+                        "switch_ms": started.elapsed().as_secs_f64() * 1000.0,
+                    })))
+                })()
+            }
+            JobKind::UnloadLora => {
+                e.clear_lora();
+                *state.active_lora.lock().unwrap() = None;
+                Ok(JobReply::Control(json!({"active_lora_id": null})))
+            }
+        };
         let info = e.info();
         state.info.lock().unwrap().finish(
             info,
@@ -811,7 +907,8 @@ fn route(state: &State, route: &str, body: Value, local: bool) -> Result<Output>
         "/v1/voices" => message(json!({"data":voices(&state.voice_dir).keys().map(|name|
             json!({"voice":name,"speaker_name":name,"supported_models":[MODEL,LEGACY]})).collect::<Vec<_>>()})),
         "/lora/list" => message(json!({"active_lora_id":null,"active_speaker":null,"loras":{}})),
-        "/lora/switch" | "/lora/unload" => bail!("LoRA unavailable"),
+        "/lora/switch" => message(state.switch_lora(&body)?),
+        "/lora/unload" => message(state.unload_lora()?),
         "/control" => {
             ensure!(local, "Local control only");
             match body["command"].as_str() {
