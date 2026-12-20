@@ -1,9 +1,11 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 // Non-windowed RF attention. One workgroup handles one head and 32 queries.
-// Eight lanes share a pair of queries. Each lane computes a 2x2 score
-// block and reuses each V load in two independent output accumulators.
-// Match attention.comp's 16-key online softmax and FP32 accumulation order.
+// 8 adjacent lanes share a pair of queries (safe for subgroupSize >= 8, both Wave32/Wave64).
+// Uses subgroupShuffleXor/subgroupShuffle for softmax reduction & P broadcast:
+// eliminates scores[] LDS, removes 1 barrier per 16-key block, and cuts exp2() ops by 5.7x.
 layout(set=0,binding=0,std430) writeonly buffer Out { vec4 y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec4 q[]; };
 layout(set=0,binding=2,std430) readonly buffer B { vec4 k[]; };
@@ -16,11 +18,13 @@ layout(local_size_x=LANES,local_size_y=ROWS) in;
 shared vec4 Q[ROWS*2][17];
 shared vec4 K[16][17];
 shared vec4 V[16][17];
-shared float scores[ROWS*2][17];
 const float LOW=-3.4e38;
+const float LOG2_SCALE=0.125*1.4426950408889634;
+
 void main(){
     uint x=gl_LocalInvocationID.x,r=gl_LocalInvocationID.y;
     uint row=gl_WorkGroupID.x*ROWS*2+r,head=gl_WorkGroupID.y;
+    uint base=gl_SubgroupInvocationID & ~7u;
     vec4 acc[2][2];
     float peak[2],den[2];
     [[unroll]] for(uint h=0;h<2;h++){
@@ -36,36 +40,48 @@ void main(){
             uint lane=gl_LocalInvocationIndex+j*(ROWS*LANES);
             uint key=lane/16,col=lane%16;
             uint pos=((t+key)*p[2]+head)*16+col;
-            // Transpose keys for adjacent lanes in the dot loop.
             K[col][key]=t+key<p[1]?k[pos]:vec4(0.);
             V[key][col]=t+key<p[1]?v[pos]:vec4(0.);
         }
         barrier();
         vec4 dotp=vec4(0.);
         [[unroll]] for(uint z=0;z<16;z++){
-            vec4 a=Q[r][z], b=Q[r+ROWS][z],c=K[z][x],d=K[z][x+8];
+            vec4 a=Q[r][z], b=Q[r+ROWS][z], c=K[z][x], d=K[z][x+8];
             dotp+=vec4(dot(a,c),dot(a,d),dot(b,c),dot(b,d));
         }
+        float p0[2],p1[2];
         [[unroll]] for(uint h=0;h<2;h++){
-            scores[r+h*ROWS][x]=t+x<p[1]?dotp[2*h]*0.125:LOW;
-            scores[r+h*ROWS][x+8]=t+x+8<p[1]?dotp[2*h+1]*0.125:LOW;
+            float s0=t+x<p[1]?dotp[2*h]*LOG2_SCALE:LOW;
+            float s1=t+x+8<p[1]?dotp[2*h+1]*LOG2_SCALE:LOW;
+            float m=max(s0,s1);
+            m=max(m,subgroupShuffleXor(m,4u));
+            m=max(m,subgroupShuffleXor(m,2u));
+            m=max(m,subgroupShuffleXor(m,1u));
+            float newPeak=max(peak[h],m);
+            float scale=exp2(peak[h]-newPeak);
+            peak[h]=newPeak;
+            float prob0=s0>LOW?exp2(s0-newPeak):0.;
+            float prob1=s1>LOW?exp2(s1-newPeak):0.;
+            p0[h]=prob0;
+            p1[h]=prob1;
+            float dsum=prob0+prob1;
+            dsum+=subgroupShuffleXor(dsum,4u);
+            dsum+=subgroupShuffleXor(dsum,2u);
+            dsum+=subgroupShuffleXor(dsum,1u);
+            den[h]=den[h]*scale+dsum;
+            acc[h][0]*=scale;
+            acc[h][1]*=scale;
         }
-        barrier();
-        [[unroll]] for(uint h=0;h<2;h++){
-            float m=peak[h];
-            [[unroll]] for(uint z=0;z<16;z++) m=max(m,scores[r+h*ROWS][z]);
-            float scale=exp(peak[h]-m);
-            peak[h]=m;
-            acc[h][0]*=scale; acc[h][1]*=scale;
-            den[h]*=scale;
-        }
-        [[unroll]] for(uint z=0;z<16;z++) {
-            [[unroll]] for(uint h=0;h<2;h++){
-                float s=scores[r+h*ROWS][z];
-                float prob=s>LOW?exp(s-peak[h]):0.;
-                den[h]+=prob;
-                acc[h][0]=fma(V[z][x],vec4(prob),acc[h][0]);
-                acc[h][1]=fma(V[z][x+8],vec4(prob),acc[h][1]);
+        [[unroll]] for(uint z=0u;z<8u;z++) {
+            vec4 vz0=V[z][x], vz1=V[z][x+8];
+            vec4 vz2=V[z+8u][x], vz3=V[z+8u][x+8];
+            [[unroll]] for(uint h=0u;h<2u;h++){
+                float pz0=subgroupShuffle(p0[h],base+z);
+                float pz1=subgroupShuffle(p1[h],base+z);
+                acc[h][0]=fma(vz0,vec4(pz0),acc[h][0]);
+                acc[h][1]=fma(vz1,vec4(pz0),acc[h][1]);
+                acc[h][0]=fma(vz2,vec4(pz1),acc[h][0]);
+                acc[h][1]=fma(vz3,vec4(pz1),acc[h][1]);
             }
         }
         barrier();
