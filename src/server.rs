@@ -39,7 +39,7 @@ struct Clip {
 
 enum JobKind {
     Synth(Request),
-    SwitchLora(PathBuf),
+    SwitchLora { id: String, dir: PathBuf },
     UnloadLora,
 }
 
@@ -139,6 +139,7 @@ struct State {
     default_ref: Mutex<Option<Reference>>,
     files: Mutex<VecDeque<Download>>,
     active_lora: Mutex<Option<String>>,
+    lora_root: Option<PathBuf>,
 }
 
 impl State {
@@ -179,17 +180,43 @@ impl State {
     }
 
     fn switch_lora(&self, body: &Value) -> Result<Value> {
-        let dir = body["lora_adapter"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("lora_id not supported yet; pass lora_adapter")?;
-        let path = PathBuf::from(dir);
-        ensure!(
-            path.is_dir(),
-            "lora_adapter must be a directory: {}",
-            path.display()
-        );
-        match self.submit(JobKind::SwitchLora(path))? {
+        let id = body["lora_id"].as_str().filter(|s| !s.is_empty());
+        let adapter = body["lora_adapter"].as_str().filter(|s| !s.is_empty());
+        let (id, dir) = if let Some(id) = id {
+            ensure!(
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "invalid lora_id"
+            );
+            let root = self
+                .lora_root
+                .as_ref()
+                .context("lora_root not configured; pass --lora-root or use lora_adapter")?;
+            let dir = root.join(id).join("lora");
+            ensure!(dir.is_dir(), "lora_id not found: {id}");
+            (id.to_string(), dir)
+        } else if let Some(adapter) = adapter {
+            let path = PathBuf::from(adapter);
+            ensure!(
+                path.is_dir(),
+                "lora_adapter must be a directory: {}",
+                path.display()
+            );
+            let derived = self.lora_root.as_ref().and_then(|root| {
+                let rel = path.strip_prefix(root).ok()?;
+                let mut parts = rel.components();
+                let id = parts.next()?.as_os_str().to_str()?.to_string();
+                match parts.next()?.as_os_str().to_str()? {
+                    "lora" if parts.next().is_none() => Some(id),
+                    _ => None,
+                }
+            });
+            let id = derived.unwrap_or_else(|| path.display().to_string());
+            (id, path)
+        } else {
+            bail!("Expected lora_id or lora_adapter");
+        };
+        match self.submit(JobKind::SwitchLora { id, dir })? {
             JobReply::Control(v) => Ok(v),
             JobReply::Clip(_) => bail!("Unexpected clip reply"),
         }
@@ -200,6 +227,61 @@ impl State {
             JobReply::Control(v) => Ok(v),
             JobReply::Clip(_) => bail!("Unexpected clip reply"),
         }
+    }
+
+    fn list_loras(&self) -> Value {
+        let active = self.active_lora.lock().unwrap().clone();
+        let Some(root) = &self.lora_root else {
+            return json!({"active_lora_id": active, "loras": []});
+        };
+        let mut loras: Vec<(String, Value)> = Vec::new();
+        let Ok(entries) = fs::read_dir(root) else {
+            return json!({"active_lora_id": active, "loras": []});
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir()
+                || !dir.join("voices.json").is_file()
+                || !dir.join("lora").join("adapter_model.safetensors").is_file()
+            {
+                continue;
+            }
+            let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let voices = fs::read(dir.join("voices.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| {
+                    v.as_object()
+                        .map(|o| o.keys().cloned().collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            let cfg = fs::read(dir.join("lora").join("adapter_config.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let r = cfg.as_ref().and_then(|c| c.get("r")).and_then(Value::as_f64);
+            let alpha = cfg
+                .as_ref()
+                .and_then(|c| c.get("lora_alpha"))
+                .and_then(Value::as_f64);
+            let scale = r.filter(|&r| r > 0.0).map(|r| alpha.map(|a| a / r));
+            let entry = json!({
+                "lora_id": id,
+                "adapter_dir": dir.join("lora").display().to_string(),
+                "voices": voices,
+                "r": r,
+                "lora_alpha": alpha,
+                "scale": scale.flatten(),
+                "active": active.as_deref() == Some(id.as_str()),
+            });
+            loras.push((id, entry));
+        }
+        loras.sort_by(|a, b| a.0.cmp(&b.0));
+        json!({
+            "active_lora_id": active,
+            "loras": loras.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        })
     }
 
     fn health(&self) -> Value {
@@ -242,7 +324,13 @@ impl State {
     }
 }
 
-pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> {
+pub fn serve(
+    mut e: Engine,
+    bind: &str,
+    cfg: &Value,
+    ipc: bool,
+    lora_root: Option<PathBuf>,
+) -> Result<bool> {
     let server = Server::http(bind).map_err(anyhow::Error::from_boxed)?;
     let limit = cfg["server"]["max_queue_size"]
         .as_u64()
@@ -284,6 +372,7 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> 
         default_ref: Mutex::new(None),
         files: Mutex::new(VecDeque::new()),
         active_lora: Mutex::new(None),
+        lora_root,
     });
     if ipc {
         let shared = state.clone();
@@ -324,7 +413,7 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> 
                 stats["queue_s"] = json!(waiting.as_secs_f64());
                 JobReply::Clip(Clip { samples, stats })
             }),
-            JobKind::SwitchLora(dir) => {
+            JobKind::SwitchLora { id, dir } => {
                 let started = Instant::now();
                 (|| -> Result<JobReply> {
                     let scale = read_lora_scale(&dir)?;
@@ -334,7 +423,6 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> 
                     let deltas = set.deltas.len();
                     let overrides = set.overrides.len();
                     e.set_lora(set)?;
-                    let id = dir.display().to_string();
                     *state.active_lora.lock().unwrap() = Some(id.clone());
                     Ok(JobReply::Control(json!({
                         "active_lora_id": id,
@@ -906,7 +994,7 @@ fn route(state: &State, route: &str, body: Value, local: bool) -> Result<Output>
         "/devices" => message(state.devices.clone()),
         "/v1/voices" => message(json!({"data":voices(&state.voice_dir).keys().map(|name|
             json!({"voice":name,"speaker_name":name,"supported_models":[MODEL,LEGACY]})).collect::<Vec<_>>()})),
-        "/lora/list" => message(json!({"active_lora_id":null,"active_speaker":null,"loras":{}})),
+        "/lora/list" => message(state.list_loras()),
         "/lora/switch" => message(state.switch_lora(&body)?),
         "/lora/unload" => message(state.unload_lora()?),
         "/control" => {

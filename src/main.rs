@@ -17,6 +17,9 @@ struct Opt {
     /// Path to a LoRA adapter directory containing adapter_config.json and adapter_model.safetensors.
     #[arg(long, global = true)]
     lora_adapter: Option<PathBuf>,
+    /// Root directory containing per-character LoRA directories (each with lora/adapter_model.safetensors and voices.json).
+    #[arg(long, global = true)]
+    lora_root: Option<PathBuf>,
     #[arg(long, global = true, default_value_t = 0)]
     device: usize,
     #[arg(long,global=true,value_parser=["fp32","bf16","fp16"])]
@@ -326,7 +329,7 @@ fn main() -> Result<()> {
                     None,
                 )?;
             }
-            if serve(e, &bind, &cfg, monitor_ipc)? {
+            if serve(e, &bind, &cfg, monitor_ipc, o.lora_root.clone())? {
                 std::process::exit(75);
             }
         }
