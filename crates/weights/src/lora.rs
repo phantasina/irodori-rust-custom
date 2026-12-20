@@ -63,29 +63,53 @@ pub struct LoraDelta {
     pub shape: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoraDtype {
+    F32,
+    I8,
+}
+
+/// A full-tensor replacement (e.g. `modules_to_save`) kept as raw bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoraOverride {
+    pub base_name: String,
+    pub dtype: LoraDtype,
+    pub shape: Vec<usize>,
+    pub data: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LoraDeltaSet {
     pub deltas: Vec<LoraDelta>,
+    pub overrides: Vec<LoraOverride>,
     pub ignored_tensors: Vec<String>,
 }
 
+const PREFIX: &str = "base_model.model.";
+const OVERRIDE_PREFIX: &str = "duration_predictor.";
+
+/// Strip the PEFT wrapper prefix so names line up with base-model keys.
+fn normalize_base_name(name: &str) -> &str {
+    name.strip_prefix(PREFIX).unwrap_or(name)
+}
+
 struct Pair<'a> {
-    base: &'a str,
+    base: String,
     a: &'a str,
     b: &'a str,
 }
 
-/// Split tensor names into sorted A/B pairs and sorted ignored names.
-fn pair_names<'a>(
+/// Classify names into A/B pairs, override names and ignored names.
+fn classify<'a>(
     names: &[&'a str],
-) -> Result<(Vec<Pair<'a>>, Vec<String>), LoraError> {
+) -> Result<(Vec<Pair<'a>>, Vec<&'a str>, Vec<String>), LoraError> {
     let mut a_map: BTreeMap<&str, &str> = BTreeMap::new();
     let mut b_map: BTreeMap<&str, &str> = BTreeMap::new();
     for &name in names {
         if let Some(base) = name.strip_suffix(A_SUFFIX) {
-            a_map.insert(base, name);
+            a_map.entry(normalize_base_name(base)).or_insert(name);
         } else if let Some(base) = name.strip_suffix(B_SUFFIX) {
-            b_map.insert(base, name);
+            b_map.entry(normalize_base_name(base)).or_insert(name);
         }
     }
 
@@ -95,7 +119,11 @@ fn pair_names<'a>(
             .get(base)
             .copied()
             .ok_or_else(|| LoraError::MissingPair(format!("{base}: A without B")))?;
-        pairs.push(Pair { base, a, b });
+        pairs.push(Pair {
+            base: base.to_string(),
+            a,
+            b,
+        });
     }
     for base in b_map.keys() {
         if !a_map.contains_key(base) {
@@ -103,15 +131,21 @@ fn pair_names<'a>(
         }
     }
 
+    let mut overrides = Vec::new();
     let mut ignored = Vec::new();
     for &name in names {
-        if !name.ends_with(A_SUFFIX) && !name.ends_with(B_SUFFIX) {
+        if name.ends_with(A_SUFFIX) || name.ends_with(B_SUFFIX) {
+            continue;
+        }
+        if normalize_base_name(name).starts_with(OVERRIDE_PREFIX) {
+            overrides.push(name);
+        } else {
             ignored.push(name.to_string());
         }
     }
     ignored.sort_unstable();
     ignored.dedup();
-    Ok((pairs, ignored))
+    Ok((pairs, overrides, ignored))
 }
 
 /// Extract little-endian F32 payload for one tensor info.
@@ -156,6 +190,63 @@ fn read_f32(
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     Ok((data, info.shape.clone()))
+}
+
+/// Extract raw little-endian bytes for an override tensor, validating dtype.
+fn read_override(
+    name: &str,
+    info: &safetensors::tensor::TensorInfo,
+    bytes: &[u8],
+    start: usize,
+) -> Result<LoraOverride, LoraError> {
+    let (dtype, width) = match info.dtype {
+        Dtype::F32 => (LoraDtype::F32, 4usize),
+        Dtype::I8 => (LoraDtype::I8, 1usize),
+        other => {
+            return Err(LoraError::UnsupportedDtype {
+                name: name.to_string(),
+                dtype: format!("{other:?}"),
+            })
+        }
+    };
+    let (a, b) = info.data_offsets;
+    let lo = start
+        .checked_add(a)
+        .ok_or_else(|| LoraError::ShapeMismatch(format!("{name}: offset overflow")))?;
+    let hi = start
+        .checked_add(b)
+        .ok_or_else(|| LoraError::ShapeMismatch(format!("{name}: offset overflow")))?;
+    let raw = bytes
+        .get(lo..hi)
+        .ok_or_else(|| LoraError::ShapeMismatch(format!("{name}: byte range out of file")))?;
+    let count = info
+        .shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| LoraError::ShapeMismatch(format!("{name}: shape overflow")))?;
+    let expected = count
+        .checked_mul(width)
+        .ok_or_else(|| LoraError::ShapeMismatch(format!("{name}: shape overflow")))?;
+    if raw.len() != expected {
+        return Err(LoraError::ShapeMismatch(format!(
+            "{name}: {} payload bytes for {count} {dtype:?} elements",
+            raw.len()
+        )));
+    }
+    if dtype == LoraDtype::F32 {
+        for (i, chunk) in raw.chunks_exact(4).enumerate() {
+            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !value.is_finite() {
+                return Err(LoraError::NonFinite(format!("{name}[{i}] is {value}")));
+            }
+        }
+    }
+    Ok(LoraOverride {
+        base_name: normalize_base_name(name).to_string(),
+        dtype,
+        shape: info.shape.clone(),
+        data: raw.to_vec(),
+    })
 }
 
 /// ΔW = scale * (B × A), A `[r, in]`, B `[out, r]`, output `[out, in]`.
@@ -226,7 +317,7 @@ pub fn load_lora_deltas(path: &Path, scale: f32) -> Result<LoraDeltaSet, LoraErr
 
     let mut names: Vec<&str> = tensors.keys().map(String::as_str).collect();
     names.sort_unstable();
-    let (pairs, ignored_tensors) = pair_names(&names)?;
+    let (pairs, override_names, ignored_tensors) = classify(&names)?;
 
     let mut deltas = Vec::with_capacity(pairs.len());
     for pair in pairs {
@@ -240,14 +331,24 @@ pub fn load_lora_deltas(path: &Path, scale: f32) -> Result<LoraDeltaSet, LoraErr
         let (b_data, b_shape) = read_f32(pair.b, b_info, &bytes, start)?;
         let data = compute_delta(&a_data, &a_shape, &b_data, &b_shape, scale)?;
         deltas.push(LoraDelta {
-            base_name: pair.base.to_string(),
+            base_name: pair.base,
             data,
             shape: vec![b_shape[0], a_shape[1]],
         });
     }
 
+    let mut overrides = Vec::with_capacity(override_names.len());
+    for name in override_names {
+        let info = tensors
+            .get(name)
+            .ok_or_else(|| LoraError::MissingPair(format!("{name}: vanished")))?;
+        overrides.push(read_override(name, info, &bytes, start)?);
+    }
+    overrides.sort_by(|a, b| a.base_name.cmp(&b.base_name));
+
     Ok(LoraDeltaSet {
         deltas,
+        overrides,
         ignored_tensors,
     })
 }
@@ -290,16 +391,27 @@ mod tests {
             "blocks.0.attn.lora_A.weight",
             "base.weight",
         ];
-        let (pairs, ignored) = pair_names(&names).expect("pairs");
+        let (pairs, overrides, ignored) = classify(&names).expect("pairs");
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].base, "blocks.0.attn");
         assert_eq!(pairs[0].a, "blocks.0.attn.lora_A.weight");
         assert_eq!(pairs[0].b, "blocks.0.attn.lora_B.weight");
+        assert!(overrides.is_empty());
         assert_eq!(ignored, vec!["base.weight", "modules_to_save.embed.weight"]);
+
+        // Prefixed and bare spellings of the same module pair up after
+        // normalization instead of becoming an orphan.
+        let mixed = [
+            "base_model.model.blocks.0.attn.lora_A.weight",
+            "blocks.0.attn.lora_B.weight",
+        ];
+        let (pairs, _, _) = classify(&mixed).expect("mixed prefixes");
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].base, "blocks.0.attn");
 
         let orphan = ["only.lora_A.weight"];
         assert!(matches!(
-            pair_names(&orphan),
+            classify(&orphan),
             Err(LoraError::MissingPair(_))
         ));
     }
@@ -348,5 +460,90 @@ mod tests {
             .ignored_tensors
             .iter()
             .any(|name| name == "ignored.weight"));
+    }
+
+    /// Write a minimal SafeTensors file (8-byte LE header len + padded header +
+    /// data) to a unique temp path and return it.
+    fn write_fixture(json: &str, data: &[u8]) -> std::path::PathBuf {
+        let mut header = json.as_bytes().to_vec();
+        while (header.len() + 8) % 8 != 0 {
+            header.push(b' ');
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(data);
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "iro_weights_lora_{}_{unique}.safetensors",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).expect("write fixture");
+        path
+    }
+
+    #[test]
+    fn classifies_prefixed_deltas_and_overrides() {
+        // Layout: A [0,16) B [16,32) null_speaker [32,40)
+        //         bracket_codes [40,43) something [43,47)
+        let json = concat!(
+            r#"{"base_model.model.layer.lora_A.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"#,
+            r#""base_model.model.layer.lora_B.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[16,32]},"#,
+            r#""base_model.model.duration_predictor.null_speaker":{"dtype":"F32","shape":[2],"data_offsets":[32,40]},"#,
+            r#""base_model.model.duration_predictor.bracket_codes":{"dtype":"I8","shape":[3],"data_offsets":[40,43]},"#,
+            r#""something.weight":{"dtype":"F32","shape":[1],"data_offsets":[43,47]}}"#,
+        );
+        let mut data = Vec::new();
+        for v in [1.0f32, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(&[0x01, 0x80, 0xff]);
+        data.extend_from_slice(&8.0f32.to_le_bytes());
+
+        let path = write_fixture(json, &data);
+        let set = load_lora_deltas(&path, 1.0);
+        std::fs::remove_file(&path).expect("remove fixture");
+        let set = set.expect("load deltas");
+
+        // ΔW: prefix stripped, still F32-only.
+        assert_eq!(set.deltas.len(), 1);
+        assert_eq!(set.deltas[0].base_name, "layer");
+        assert_eq!(set.deltas[0].shape, vec![2, 2]);
+        assert_eq!(set.deltas[0].data, vec![7.0, 10.0, 15.0, 22.0]);
+
+        // Overrides sorted by base_name; raw bytes preserved.
+        let names: Vec<&str> = set
+            .overrides
+            .iter()
+            .map(|o| o.base_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "duration_predictor.bracket_codes",
+                "duration_predictor.null_speaker"
+            ]
+        );
+        let codes = &set.overrides[0];
+        assert_eq!(codes.dtype, LoraDtype::I8);
+        assert_eq!(codes.shape, vec![3]);
+        assert_eq!(codes.data, vec![0x01, 0x80, 0xff]);
+        let speaker = &set.overrides[1];
+        assert_eq!(speaker.dtype, LoraDtype::F32);
+        assert_eq!(speaker.shape, vec![2]);
+        assert_eq!(speaker.data.len(), 8);
+        let speaker_f32: Vec<f32> = speaker
+            .data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(speaker_f32, vec![5.0, 6.0]);
+
+        // Non-LoRA, non-override keys keep their original spelling.
+        assert_eq!(set.ignored_tensors, vec!["something.weight"]);
     }
 }
